@@ -6,10 +6,10 @@
 
 project:
   name: sea-flood-3class
-  gee_project: "plenary-shade-484308-j0"      # <-- set after GEE registration (Phase 0)
+  gee_project: "YOUR-GEE-PROJECT-ID"      # <-- set after GEE registration (Phase 0)
   drive_root: "/content/drive/MyDrive/sea-flood-3class"   # Colab Google Drive root
   gee_export_folder: "sea_flood_exports"  # Drive folder used by GEE batch exports
-  gee_asset_root: "projects/plenary-shade-484308-j0/assets/sea_flood"  # uploaded label vectors
+  gee_asset_root: "projects/YOUR-GEE-PROJECT-ID/assets/sea_flood"  # uploaded label vectors
 
 paths:
   events_csv: configs/events.csv
@@ -36,8 +36,11 @@ sentinel1:
   instrument_mode: IW
   polarizations: [VV, VH]
   resolution_m: 10
-  post_max_day_offset: 1       # post image must be within +/-1 day of the label's source image
-  pre_window_days: [12, 60]    # pre images: 12-60 days before flood onset
+  local_utc_offset_hours: 7    # all date matching in local time (descending pass ~06:00 local = previous UTC day)
+  post_max_day_offset: 1       # post image within +/-1 LOCAL day of the label's source image
+  pre_max_days_before_onset: 60  # pre images: local dates in [onset-60, onset-1]
+  pre_window_days: [12, 60]    # fallback relative to post date when onset_date is unknown
+  pre_max_rain_3day_mm: 30     # CHIRPS 3-day rain above this -> pre image flagged as wet
   pre_min_images: 2
   pre_reducer: median
   same_relative_orbit: true    # pre and post from the same relative orbit and pass direction

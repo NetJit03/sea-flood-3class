@@ -10,7 +10,7 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 
 REQUIRED_EVENT_COLUMNS = [
     "aoi_id", "event_id", "country", "region", "event_name", "year",
-    "post_date", "post_date_status", "label_source", "label_sensor", "label_url",
+    "post_date", "post_date_status", "onset_date", "onset_status", "label_source", "label_sensor", "label_url",
     "setting", "proposed_split", "status", "approx_lon", "approx_lat", "notes",
 ]
 VALID_SPLITS = {"train", "val", "test", "exclude"}

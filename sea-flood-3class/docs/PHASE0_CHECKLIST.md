@@ -25,5 +25,5 @@
 - [ ] ผลต้องจบด้วย `PHASE 0 CHECK: PASS`
 
 ## 4. ผลลัพธ์ที่ต้องได้ก่อนเข้า Phase 1
-- [ ] `outputs/s1_availability.csv` แสดงว่าแต่ละ AOI มีภาพ post ตรงวัน และมีภาพ pre (orbit เดียวกัน) อย่างน้อย 2 ภาพ
+- [ ] `outputs/s1_availability_v2.csv` แสดงว่าแต่ละ AOI มีภาพ post ตรงวัน และมีภาพ pre (orbit เดียวกัน) อย่างน้อย 2 ภาพ
 - [ ] ส่งไฟล์นี้กลับมาเพื่อเริ่ม Phase 1

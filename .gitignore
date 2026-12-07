@@ -1,0 +1,30 @@
+# Data and model outputs are not versioned (too large); see data/README.md
+data/raw/
+data/interim/
+data/patches/
+outputs/
+checkpoints/
+*.tif
+*.tiff
+*.npy
+*.npz
+*.pt
+*.pth
+*.ckpt
+
+# Label vectors downloaded from UNOSAT / Sentinel Asia (record URLs in configs/events.csv instead)
+data/labels_vector/
+
+# Python
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+.pytest_cache/
+.venv/
+venv/
+
+# Secrets / local
+.env
+*.json.key
+credentials*.json
+.DS_Store

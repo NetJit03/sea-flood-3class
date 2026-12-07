@@ -32,7 +32,15 @@ def load_events(path: str | Path = "configs/events.csv") -> pd.DataFrame:
     return pd.read_csv(path, dtype={"post_date": str})
 
 
-def validate_events(df: pd.DataFrame) -> list[str]:
+def _haversine_km(lon1, lat1, lon2, lat2) -> float:
+    import math
+    p1, p2 = math.radians(lat1), math.radians(lat2)
+    dp, dl = p2 - p1, math.radians(lon2 - lon1)
+    a = math.sin(dp / 2) ** 2 + math.cos(p1) * math.cos(p2) * math.sin(dl / 2) ** 2
+    return 2 * 6371 * math.asin(math.sqrt(a))
+
+
+def validate_events(df: pd.DataFrame, min_split_distance_km: float = 50.0) -> list[str]:
     """Return a list of problems (empty list = catalog is consistent)."""
     problems: list[str] = []
     missing = [c for c in REQUIRED_EVENT_COLUMNS if c not in df.columns]
@@ -56,6 +64,30 @@ def validate_events(df: pd.DataFrame) -> list[str]:
     leaking = n_splits[n_splits > 1].index.tolist()
     if leaking:
         problems.append(f"event split leakage (AOIs of one event in different splits): {leaking}")
+
+    # Storm-level grouping: AOIs of one storm (e.g. Podul 2019 in TH and LA, days apart and adjacent)
+    # must share a split, otherwise neighbouring pixels of the same flood leak across splits
+    if "storm_group" in df.columns:
+        act = df[(df["status"] != "excluded") & (df["storm_group"].fillna("") != "")]
+        ns = act.groupby("storm_group")["proposed_split"].nunique()
+        bad = ns[ns > 1].index.tolist()
+        if bad:
+            problems.append(f"storm-group split leakage: {bad}")
+
+    # Spatial separation: AOIs of different splits must not share a landscape
+    # (e.g. Bolikhamxay 2025 in train would leak the Bolikhamxay 2024 val area)
+    if {"approx_lon", "approx_lat"} <= set(df.columns):
+        act = df[(df["status"] != "excluded") & df["proposed_split"].isin(["train", "val", "test"])]
+        pts = act[["aoi_id", "proposed_split", "approx_lon", "approx_lat"]].astype({"approx_lon": float, "approx_lat": float})
+        close = []
+        for i, a in pts.iterrows():
+            for j, b in pts.iterrows():
+                if i < j and a.proposed_split != b.proposed_split:
+                    d = _haversine_km(a.approx_lon, a.approx_lat, b.approx_lon, b.approx_lat)
+                    if d < min_split_distance_km:
+                        close.append(f"{a.aoi_id}({a.proposed_split})~{b.aoi_id}({b.proposed_split}) {d:.0f} km")
+        if close:
+            problems.append(f"AOIs of different splits closer than {min_split_distance_km} km: {close}")
 
     # AOIs marked ready or later must have a concrete single post date
     ready = df["status"].isin({"ready", "exported", "qa_passed"})

@@ -79,8 +79,8 @@ python gee/00_check_s1_availability.py --project YOUR-GEE-PROJECT-ID
 | phase | content | status |
 |---|---|---|
 | 0 | setup, config, catalog, env check | done |
-| 1 | label inventory | – |
-| 2 | GEE export | – |
+| 1 | label inventory | done |
+| 2 | GEE export | scripts ready |
 | 3 | QA, patches, split, descriptive stats | – |
 | 4 | baselines (Otsu+JRC, ratio, RF) | – |
 | 5 | U-Net ablation A–E, learning curve | – |

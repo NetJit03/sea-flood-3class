@@ -13,6 +13,7 @@ Tool: Claude (Anthropic), model Claude Opus 5.5, via claude.ai.
 | 2026-12-07 | design | Research plan, input ablation design, 13-day roadmap | Plan text | Reviewed against course instructions and supervisor feedback | to verify |
 | 2026-12-07 | data | Candidate flood events in SEA with label sources and dates | `configs/events.csv` (status = candidate / to_search) | Every row verified at the source in Phase 1 before use | to verify |
 | 2026-12-07 | code | Repository scaffold, config, catalog checks, env check, GEE availability script, Colab notebook | Files in this repository (Phase 0) | Code read, run, and tests passed by the author | to verify |
+| 2026-12-07/08 | data | Phase 1 catalog edits, Phase 2 window planning, GEE export, label builder, QA statistics; design reviewed against an external critique (docs/DESIGN_DECISIONS.md) | Code in gee/, src/data/, scripts/, tests/ | 18 unit tests; dry-run and visual QA of stacks/labels by the author before use | to verify |
 
 Rules followed:
 - No GenAI-generated number, citation or quotation enters the report without checking the primary source.

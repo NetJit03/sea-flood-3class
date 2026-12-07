@@ -28,7 +28,10 @@ label:
     band: occurrence
     threshold_pct: 80        # occurrence >= 80% -> permanent water
     sensitivity_pct: [70, 90]
-  flood_rule: "label_water AND NOT permanent_water"
+  ignore_no_dry_pre: false    # sensitivity run: true -> pixels with n_pre_dry == 0 become ignore (255)
+  pre_water_db: -18          # QA only: pre VV below this looks like water (flags stale JRC / wrong onset)
+  near_flood_buffer_km: 3    # providers without analysed extent: "other" only within 3 km of mapped flood
+  flood_rule: "label_water AND NOT permanent_water"   # flood = water BEYOND the normal (JRC) water extent
   other_rule: "inside analysed extent AND NOT (flood OR permanent_water)"
 
 sentinel1:
@@ -61,6 +64,24 @@ export:
   crs: auto_utm               # UTM zone of the AOI centroid
   dtype: int16
   db_scale_factor: 100        # dB * 100 stored as int16
+  hand_scale: 10              # HAND m * 10
+  slope_scale: 100            # slope degrees * 100
+  nodata: -32768              # S1 pixels without data (-> ignore 255 in labels)
+  bands: [post_VV, post_VH, pre_VV, pre_VH, dem, hand, slope, jrc_occurrence, worldcover, n_pre_dry]
+  clamp:                      # applied before int16 so values never reach nodata or overflow
+    s1_db: [-60, 30]          # -> -6000..3000 after x100
+    hand_m: [0, 3000]         # -> 0..30000 after x10
+    dem_m: [-100, 9000]
+
+# Phase 2: export windows (UTM tiles) per AOI
+windows:
+  size_km: 15.36              # 1536 x 1536 px at 10 m = exactly 6 x 6 patches of 256 (no edge remainder)
+  min_flood_frac: 0.01        # tile counts as "flood" if >= 1 % of it is flood
+  max_per_aoi: 10             # caps big AOIs so no single AOI dominates
+  n_low_per_aoi: 2            # low-flood tiles per AOI (dry land / permanent water), train only
+  max_per_aoi_eval: 12        # val/test: stratified sample keeping the AOI's real flood prevalence
+  min_gap_km_between_splits: 2  # train/val windows closer than this to a more protected split are dropped
+  seed: 42
 
 # Input ablation sets (band names as exported)
 input_sets:
@@ -77,8 +98,9 @@ patch:
   keep_noflood_frac: 0.3       # keep 30% of patches that contain no flood pixels
 
 split:
-  strategy: event_based        # all AOIs of one event_id stay in the same split
+  strategy: storm_group        # all AOIs of one storm_group (and event_id) stay in the same split
   column: proposed_split       # train / val / test / exclude, set in events.csv
+  min_distance_km_between_splits: 50   # AOI centres of different splits must be >= 50 km apart (no shared landscape)
 
 train:
   model: unet
@@ -93,7 +115,8 @@ train:
   early_stopping_patience: 8
   augment: [hflip, vflip, rot90, gaussian_db_noise, gamma_speckle]
   seeds: [42, 1337, 2026]
-  learning_curve_fracs: [0.25, 0.5, 1.0]   # fraction of training events
+  learning_curve_n_aoi: [2, 4, 6]   # number of TRAINING AOIs (not independent events: only 2 storms in train);
+                                    # each level reports its storms and window count
 
 evaluation:
   metrics: [iou, f1, precision, recall, overall_accuracy]

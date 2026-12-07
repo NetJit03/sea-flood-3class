@@ -6,10 +6,10 @@
 
 project:
   name: sea-flood-3class
-  gee_project: "YOUR-GEE-PROJECT-ID"      # <-- set after GEE registration (Phase 0)
+  gee_project: "plenary-shade-484308-j0"      # <-- set after GEE registration (Phase 0)
   drive_root: "/content/drive/MyDrive/sea-flood-3class"   # Colab Google Drive root
   gee_export_folder: "sea_flood_exports"  # Drive folder used by GEE batch exports
-  gee_asset_root: "projects/YOUR-GEE-PROJECT-ID/assets/sea_flood"  # uploaded label vectors
+  gee_asset_root: "projects/plenary-shade-484308-j0/assets/sea_flood"  # uploaded label vectors
 
 paths:
   events_csv: configs/events.csv

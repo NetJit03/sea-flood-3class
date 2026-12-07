@@ -1,0 +1,99 @@
+# ============================================================
+# SEA flood mapping: permanent water vs flood vs other (3-class)
+# Single source of truth for every parameter used in the project.
+# Change values here, never hard-code them in scripts.
+# ============================================================
+
+project:
+  name: sea-flood-3class
+  gee_project: "plenary-shade-484308-j0"      # <-- set after GEE registration (Phase 0)
+  drive_root: "/content/drive/MyDrive/sea-flood-3class"   # Colab Google Drive root
+  gee_export_folder: "sea_flood_exports"  # Drive folder used by GEE batch exports
+  gee_asset_root: "projects/plenary-shade-484308-j0/assets/sea_flood"  # uploaded label vectors
+
+paths:
+  events_csv: configs/events.csv
+  raw: data/raw
+  interim: data/interim
+  patches: data/patches
+  outputs: outputs
+
+classes:
+  names: {0: other, 1: permanent_water, 2: flood}
+  ignore_index: 255          # pixels outside the label product's analysed extent
+
+label:
+  permanent_water:
+    source: JRC/GSW1_4/GlobalSurfaceWater
+    band: occurrence
+    threshold_pct: 80        # occurrence >= 80% -> permanent water
+    sensitivity_pct: [70, 90]
+  flood_rule: "label_water AND NOT permanent_water"
+  other_rule: "inside analysed extent AND NOT (flood OR permanent_water)"
+
+sentinel1:
+  collection: COPERNICUS/S1_GRD
+  instrument_mode: IW
+  polarizations: [VV, VH]
+  resolution_m: 10
+  post_max_day_offset: 1       # post image must be within +/-1 day of the label's source image
+  pre_window_days: [12, 60]    # pre images: 12-60 days before flood onset
+  pre_min_images: 2
+  pre_reducer: median
+  same_relative_orbit: true    # pre and post from the same relative orbit and pass direction
+  speckle_filter: none         # raw dB; robustness handled by augmentation (see train.augment)
+  clip_db:
+    VV: [-30.0, 0.0]
+    VH: [-35.0, -5.0]
+
+ancillary:
+  dem:        {id: COPERNICUS/DEM/GLO30, band: DEM}
+  hand:       {id: MERIT/Hydro/v1_0_1, band: hnd}
+  jrc:        {id: JRC/GSW1_4/GlobalSurfaceWater, band: occurrence}
+  worldcover: {id: ESA/WorldCover/v200, band: Map, urban_class: 50}   # evaluation mask only
+  chirps:     {id: UCSB-CHG/CHIRPS/DAILY, band: precipitation}         # pre-image screening + stats
+
+export:
+  scale_m: 10
+  crs: auto_utm               # UTM zone of the AOI centroid
+  dtype: int16
+  db_scale_factor: 100        # dB * 100 stored as int16
+
+# Input ablation sets (band names as exported)
+input_sets:
+  A: [post_VV, post_VH]
+  B: [post_VV, post_VH, pre_VV, pre_VH]
+  C: [post_VV, post_VH, pre_VV, pre_VH, diff_VV, diff_VH]
+  D: [post_VV, post_VH, pre_VV, pre_VH, diff_VV, diff_VH, dem, hand, slope]
+  E: [post_VV, post_VH, pre_VV, pre_VH, diff_VV, diff_VH, dem, hand, slope, jrc_occurrence]
+
+patch:
+  size: 256
+  stride: 256
+  min_valid_frac: 0.8          # drop patches with >20% ignore pixels
+  keep_noflood_frac: 0.3       # keep 30% of patches that contain no flood pixels
+
+split:
+  strategy: event_based        # all AOIs of one event_id stay in the same split
+  column: proposed_split       # train / val / test / exclude, set in events.csv
+
+train:
+  model: unet
+  encoder: resnet34
+  encoder_weights: imagenet    # first conv adapted to N input channels by smp
+  epochs: 40
+  batch_size: 16
+  optimizer: adamw
+  lr: 3.0e-4
+  weight_decay: 1.0e-4
+  loss: {ce_weight: 1.0, dice_weight: 1.0, class_weights: auto}   # auto = inverse sqrt frequency on train
+  early_stopping_patience: 8
+  augment: [hflip, vflip, rot90, gaussian_db_noise, gamma_speckle]
+  seeds: [42, 1337, 2026]
+  learning_curve_fracs: [0.25, 0.5, 1.0]   # fraction of training events
+
+evaluation:
+  metrics: [iou, f1, precision, recall, overall_accuracy]
+  per_event: true
+  strata: [urban, open]       # from WorldCover class 50 vs rest
+  binary_view: "flood vs not-flood"   # 2x2 confusion matrix requested by the course

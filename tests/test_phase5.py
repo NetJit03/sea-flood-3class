@@ -73,6 +73,16 @@ def test_train_smoke_and_resume(tmp_path):
     assert (tmp_path / "fig" / "phase6_loss_curves.png").exists()
     assert "auc_flood" in pd.read_csv(tmp_path / "eval" / "roc_auc.csv").columns
 
+    xai = _load("08_xai")
+    assert xai.main(["--run", "unet_C_s42_aoiall", "--split", "val", "--cap", "3", "--repeats", "1"],
+                    patches_root=tmp_path / "p", ckpt_root=tmp_path / "ck", out_dir=tmp_path / "xai",
+                    fig_dir=tmp_path / "fig", stats_path=out / "norm_stats.json") == 0
+    imp = pd.read_csv(tmp_path / "xai" / "permutation_importance_unet_C_s42_aoiall.csv")
+    assert {"channel", "group"} == set(imp.kind) and len(imp[imp.kind == "channel"]) == 6
+    model = tr.build_model(cfg, 6, pretrained=False)
+    cam, pred = xai.seg_gradcam(model, torch.randn(2, 6, 256, 256), model.decoder.blocks[1])
+    assert cam.shape == (2, 256, 256) and 0 <= cam.min() and cam.max() <= 1 + 1e-6
+
 
 def test_relabel_for_other_jrc_threshold():
     from src.data.labels import relabel

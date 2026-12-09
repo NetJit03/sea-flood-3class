@@ -13,18 +13,20 @@ class PatchStore:
     """All patches of one split kept as int16 in RAM (~1.3 MB per patch)."""
 
     def __init__(self, root: Path, split: str, aoi_ids: list[str] | None = None):
-        xs, ys, metas = [], [], []
+        xs, ys, ps, metas = [], [], [], []
         for f in sorted((Path(root) / split).glob("*.npz")):
             z = np.load(f, allow_pickle=False)
             meta = json.loads(str(z["meta"]))
             if aoi_ids is not None and meta["aoi_id"] not in aoi_ids:
                 continue
             xs.append(z["X"]); ys.append(z["Y"])
+            ps.append(z["P"] if "P" in z.files else (z["Y"] == 2).astype(np.uint8))
             metas += [meta] * len(z["Y"])
         if not xs:
             raise FileNotFoundError(f"no patches for split={split} in {root} (aoi filter={aoi_ids})")
         self.X = np.concatenate(xs)
         self.Y = np.concatenate(ys)
+        self.P = np.concatenate(ps)          # raw provider flood polygon (JRC sensitivity)
         self.meta = metas
 
     def __len__(self):

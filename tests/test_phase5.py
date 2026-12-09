@@ -65,6 +65,23 @@ def test_train_smoke_and_resume(tmp_path):
     assert list(h.columns[:3]) == ["epoch", "train_loss", "val_loss"] and len(h) == 2
     assert tr.train_one(cfg, "C", 42, None, **kw)["best_epoch"] == res["best_epoch"]   # finished run is skipped
 
+    ev = _load("07_evaluate")
+    assert ev.main(["--n-roc", "5000"], patches_root=tmp_path / "p", runs_root=tmp_path / "runs", ckpt_root=tmp_path / "ck",
+                   out_dir=tmp_path / "eval", fig_dir=tmp_path / "fig", stats_path=out / "norm_stats.json") == 0
+    m = pd.read_csv(tmp_path / "eval" / "metrics_long.csv")
+    assert set(m.jrc_gt_threshold) == {70, 80, 90} and {"aoi", "landcover", "pre_image"} <= set(m.stratum)
+    assert (tmp_path / "fig" / "phase6_loss_curves.png").exists()
+    assert "auc_flood" in pd.read_csv(tmp_path / "eval" / "roc_auc.csv").columns
+
+
+def test_relabel_for_other_jrc_threshold():
+    from src.data.labels import relabel
+    y = np.array([[0, 1, 2, 255]], np.uint8)
+    poly = np.array([[0, 1, 1, 255]], np.uint8)
+    jrc = np.array([[0, 85, 75, 0]], np.float32)
+    assert relabel(y, poly, jrc, 90).tolist() == [[0, 2, 2, 255]]     # 85 % no longer permanent -> flood (inside polygon)
+    assert relabel(y, poly, jrc, 70).tolist() == [[0, 1, 1, 255]]     # 75 % becomes permanent
+
 
 def _load_test_helpers():
     spec = importlib.util.spec_from_file_location("t34", ROOT / "tests" / "test_phase34.py")

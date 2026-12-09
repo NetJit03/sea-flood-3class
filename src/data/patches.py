@@ -31,10 +31,12 @@ def window_to_arrays(stack_path: str, label_path: str, size: int, min_valid_frac
                      is_train: bool, keep_noflood_frac: float, seed: int):
     with rasterio.open(stack_path) as s, rasterio.open(label_path) as l:
         x, y = s.read(), l.read(1)
+        poly = l.read(2) if l.count >= 2 else (y == FLOOD).astype(np.uint8)
     rng = np.random.default_rng(seed)
     rc = select_patches(y, size, min_valid_frac, is_train, keep_noflood_frac, rng)
     if not rc:
-        return None, None, []
+        return None, None, [], None
     X = np.stack([x[:, r:r + size, c:c + size] for r, c in rc])
     Y = np.stack([y[r:r + size, c:c + size] for r, c in rc])
-    return X, Y, rc
+    P = np.stack([poly[r:r + size, c:c + size] for r, c in rc])
+    return X, Y, rc, P

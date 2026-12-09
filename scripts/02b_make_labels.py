@@ -48,11 +48,12 @@ def main() -> int:
                 col, val = [s.strip() for s in e.label_filter.split("==")]
                 g = g[g[col].astype(str) == val]
             cache[w.aoi_id] = g
-        y, prof = build_label(str(tif), cache[w.aoi_id], ext.loc[w.aoi_id].geometry,
-                              cfg["export"]["bands"], thr, cfg["export"]["nodata"],
-                              ignore_no_dry_pre=cfg["label"]["ignore_no_dry_pre"])
+        y, prof, poly = build_label(str(tif), cache[w.aoi_id], ext.loc[w.aoi_id].geometry,
+                                    cfg["export"]["bands"], thr, cfg["export"]["nodata"],
+                                    ignore_no_dry_pre=cfg["label"]["ignore_no_dry_pre"], return_polygon=True)
         with rasterio.open(stacks / f"{w.name}_label.tif", "w", **prof) as dst:
-            dst.write(y, 1)
+            dst.write(y, 1)          # band 1: 3-class label used for training
+            dst.write(poly, 2)       # band 2: raw provider flood polygon (JRC-threshold sensitivity)
         c = class_counts(y)
         with rasterio.open(tif) as src:
             arr = src.read()

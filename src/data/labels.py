@@ -15,7 +15,11 @@ OTHER, PERMANENT, FLOOD, IGNORE = 0, 1, 2, 255
 
 
 def build_label(stack_path: str, label: gpd.GeoDataFrame, extent_ll, band_names: list[str],
-                jrc_threshold: float, nodata: int, ignore_no_dry_pre: bool = False) -> tuple[np.ndarray, dict]:
+                jrc_threshold: float, nodata: int, ignore_no_dry_pre: bool = False,
+                return_polygon: bool = False):
+    """Returns (y, profile) or, with return_polygon, (y, profile, polygon) where polygon is the raw
+    provider flood mask (1 = inside a flood polygon, 255 = where y is ignore). Keeping it allows the
+    flood/permanent split to be recomputed for other JRC thresholds without re-rasterising."""
     with rasterio.open(stack_path) as src:
         arr = src.read()
         profile = src.profile
@@ -42,7 +46,20 @@ def build_label(stack_path: str, label: gpd.GeoDataFrame, extent_ll, band_names:
         y[arr[b["n_pre_dry"]] == 0] = IGNORE
 
     out_profile = {**profile, "count": 1, "dtype": "uint8", "nodata": IGNORE, "compress": "deflate"}
+    if return_polygon:
+        poly = np.where(y == IGNORE, IGNORE, flood).astype(np.uint8)
+        return y, {**out_profile, "count": 2}, poly
     return y, out_profile
+
+
+def relabel(y: np.ndarray, polygon: np.ndarray, jrc: np.ndarray, threshold: float) -> np.ndarray:
+    """Ground truth for another JRC threshold (sensitivity analysis), from the stored polygon mask."""
+    out = np.full(y.shape, OTHER, np.uint8)
+    perm = jrc >= threshold
+    out[perm] = PERMANENT
+    out[(polygon == 1) & ~perm] = FLOOD
+    out[y == IGNORE] = IGNORE
+    return out
 
 
 def class_counts(y: np.ndarray) -> dict:

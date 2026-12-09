@@ -94,8 +94,8 @@ def main(argv=None, patches_root: Path | None = None, out_dir: Path | None = Non
         params["otsu_global_vv_db"] = otsu(Ftr[:, ci["post_VV"]])
     if "change" in args.methods:
         best = (-1, None)
-        for td in (-1, -2, -3, -4, -5, -6, -8):
-            for tw in (-12, -14, -16, -18, -20):
+        for td in (1, 0, -0.5, -1, -1.5, -2, -3, -4, -5, -6, -8):
+            for tw in (-10, -11, -12, -13, -14, -15, -16, -18, -20):
                 water = (Ftr[:, ci["diff_VV"]] < td) & (Ftr[:, ci["post_VV"]] < tw)
                 pred = rule_predict(water, Ftr[:, ci["jrc_occurrence"]], thr_jrc)
                 iou = metrics_from_cm(confusion(ytr, pred))["iou_flood"]
@@ -103,6 +103,8 @@ def main(argv=None, patches_root: Path | None = None, out_dir: Path | None = Non
                     best = (iou, (td, tw))
         params["change_t_diff_db"], params["change_t_water_db"] = best[1]
         params["change_train_iou_flood"] = float(best[0])
+        if best[1][0] in (1, -8) or best[1][1] in (-10, -20):
+            print("WARNING: change-detection optimum on the edge of the search grid:", best[1])
     rf = None
     if "rf" in args.methods:
         from sklearn.ensemble import RandomForestClassifier

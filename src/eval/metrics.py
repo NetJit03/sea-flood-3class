@@ -30,7 +30,7 @@ def metrics_from_cm(cm: np.ndarray, names=CLASSES) -> dict:
     for i, n in enumerate(names):
         out.update({f"iou_{n}": iou[i], f"f1_{n}": f1[i], f"precision_{n}": prec[i], f"recall_{n}": rec[i],
                     f"support_{n}": int(cm[i].sum())})
-    out["miou"] = float(np.nanmean(iou))
+    out["miou"] = float(np.nanmean(iou)) if np.isfinite(iou).any() else float("nan")
     return out
 
 

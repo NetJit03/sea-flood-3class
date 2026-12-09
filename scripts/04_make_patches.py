@@ -52,14 +52,14 @@ def main(stacks: Path | None = None, patches_root: Path | None = None, out: Path
             missing.append(w.name)
             continue
         is_train = w.split == "train"
-        X, Y, rc = window_to_arrays(str(st), str(lb), pc["size"], pc["min_valid_frac"], is_train,
+        X, Y, rc, P = window_to_arrays(str(st), str(lb), pc["size"], pc["min_valid_frac"], is_train,
                                     pc["keep_noflood_frac"], seed=zlib.crc32(w.name.encode()) % 2**31)
         if X is None:
             continue
         d = patches_root / w.split
         d.mkdir(parents=True, exist_ok=True)
         meta = {k: getattr(w, k) for k in ("name", "aoi_id", "storm_group", "split", "label_quality", "kind")}
-        np.savez_compressed(d / f"{w.name}.npz", X=X, Y=Y, rc=np.array(rc, np.int16), meta=json.dumps(meta))
+        np.savez_compressed(d / f"{w.name}.npz", X=X, Y=Y, P=P, rc=np.array(rc, np.int16), meta=json.dumps(meta))
 
         cnt = {k: int((Y == k).sum()) for k in (0, 1, 2, 255)}
         counts.append({**meta, "n_patches": len(rc), "other": cnt[0], "permanent": cnt[1], "flood": cnt[2], "ignore": cnt[255]})

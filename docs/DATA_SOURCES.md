@@ -8,7 +8,7 @@ Record the exact asset ID, version, access date and terms for every dataset used
 | layer | GEE asset ID | resolution | used for | terms / attribution | accessed |
 |---|---|---|---|---|---|
 | Sentinel-1 GRD (IW, VV/VH, dB) | `COPERNICUS/S1_GRD` | 10 m | pre/post inputs | Copernicus Sentinel data terms; credit "Contains modified Copernicus Sentinel data [year]" | |
-| Copernicus DEM GLO-30 | `COPERNICUS/DEM/GLO30` | 30 m | DEM, slope | check | |
+| Copernicus DEM GLO-30 | `COPERNICUS/DEM/GLO30` (version used for all exports on 2026-12-09; GEE marks it deprecated, superseded by `COPERNICUS/DEM/GLO30_2024_1` — kept for consistency) | 30 m | DEM, slope | check | 2026-12-09 |
 | MERIT Hydro (HAND) | `MERIT/Hydro/v1_0_1`, band `hnd` | ~90 m | HAND | check (non-commercial licence) | |
 | JRC Global Surface Water v1.4 | `JRC/GSW1_4/GlobalSurfaceWater`, band `occurrence` | 30 m | permanent-water label, input set E | check; cite Pekel et al. 2016 | |
 | ESA WorldCover 2021 | `ESA/WorldCover/v200` | 10 m | urban/open strata (evaluation only) | CC BY 4.0; cite Zanaga et al. 2022 | |

@@ -83,7 +83,7 @@ python gee/00_check_s1_availability.py --project YOUR-GEE-PROJECT-ID
 | 2 | GEE export | running |
 | 3 | QA, patches, split, descriptive stats | scripts ready |
 | 4 | baselines (Otsu global/local, change threshold, RF) | scripts ready |
-| 5 | U-Net ablation A–E, learning curve | – |
+| 5 | U-Net ablation A–E, seeds, learning curve | scripts ready |
 | 6 | evaluation | – |
 | 7 | XAI, error analysis | – |
 | 8 | report | – |

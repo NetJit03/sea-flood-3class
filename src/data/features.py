@@ -33,10 +33,7 @@ def decode(x: np.ndarray, band_names: list[str], cfg_export: dict) -> dict[str, 
     return out
 
 
-def build_inputs(x: np.ndarray, band_names: list[str], cfg_export: dict, channels: list[str],
-                 stats: dict | None = None) -> np.ndarray:
-    """(N, B, H, W) int16 -> (N, C, H, W) float32, z-scored with `stats` if given; NaN -> 0."""
-    d = decode(x, band_names, cfg_export)
+def channels_from_decoded(d: dict, channels: list[str], stats: dict | None = None) -> np.ndarray:
     arrs = []
     for c in channels:
         v = d[c]
@@ -44,6 +41,26 @@ def build_inputs(x: np.ndarray, band_names: list[str], cfg_export: dict, channel
             v = (v - stats[c]["mean"]) / (stats[c]["std"] + 1e-6)
         arrs.append(np.nan_to_num(v, nan=0.0))
     return np.stack(arrs, axis=-3).astype(np.float32)
+
+
+def build_inputs(x: np.ndarray, band_names: list[str], cfg_export: dict, channels: list[str],
+                 stats: dict | None = None) -> np.ndarray:
+    """(N, B, H, W) int16 -> (N, C, H, W) float32, z-scored with `stats` if given; NaN -> 0."""
+    return channels_from_decoded(decode(x, band_names, cfg_export), channels, stats)
+
+
+def s1_noise(d: dict, rng: np.random.Generator, sigma_db: float = 0.5, looks: float = 5.0) -> dict:
+    """Intensity augmentation for SAR (Bereczky et al. favour intensity/speckle over geometric only):
+    additive Gaussian noise in dB plus multiplicative Gamma speckle (mean 1, `looks` looks), applied
+    independently to post and pre images; differences are recomputed afterwards."""
+    d = dict(d)
+    for n in S1:
+        v = d[n]
+        speckle = 10 * np.log10(rng.gamma(looks, 1.0 / looks, size=v.shape).clip(1e-3))
+        d[n] = v + rng.normal(0, sigma_db, size=v.shape).astype(np.float32) + speckle.astype(np.float32)
+    d["diff_VV"] = d["post_VV"] - d["pre_VV"]
+    d["diff_VH"] = d["post_VH"] - d["pre_VH"]
+    return d
 
 
 def running_stats(samples: dict[str, list[np.ndarray]]) -> dict:

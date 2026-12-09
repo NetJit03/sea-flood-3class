@@ -80,9 +80,9 @@ python gee/00_check_s1_availability.py --project YOUR-GEE-PROJECT-ID
 |---|---|---|
 | 0 | setup, config, catalog, env check | done |
 | 1 | label inventory | done |
-| 2 | GEE export | scripts ready |
-| 3 | QA, patches, split, descriptive stats | – |
-| 4 | baselines (Otsu+JRC, ratio, RF) | – |
+| 2 | GEE export | running |
+| 3 | QA, patches, split, descriptive stats | scripts ready |
+| 4 | baselines (Otsu global/local, change threshold, RF) | scripts ready |
 | 5 | U-Net ablation A–E, learning curve | – |
 | 6 | evaluation | – |
 | 7 | XAI, error analysis | – |

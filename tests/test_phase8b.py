@@ -1,0 +1,49 @@
+"""Phase 8b: visual-check bundle on synthetic windows (no Earth Engine)."""
+import importlib.util
+import sys
+from pathlib import Path
+
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+
+def _load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+    return m
+
+
+def test_build_blind_bundle_resume_and_summarize(tmp_path):
+    t34 = _load("t34", ROOT / "tests" / "test_phase34.py")
+    stacks, out = tmp_path / "stacks", tmp_path / "vc"
+    stacks.mkdir()
+    rows = []
+    for i, split in enumerate(["train", "train", "val", "test"]):
+        name = f"A{i}_w00"; t34._window(stacks, name, seed=i)
+        rows.append({"name": name, "aoi_id": f"A{i}", "storm_group": f"S{i}", "split": split,
+                     "label_quality": "analyst_unosat", "kind": "flood"})
+    pd.DataFrame(rows).to_csv(tmp_path / "manifest.csv", index=False)
+    vc = _load("v10", ROOT / "scripts" / "10_visual_check.py")
+    kw = dict(stacks=stacks, out_dir=out, manifest=tmp_path / "manifest.csv", events=ROOT / "configs" / "events.csv")
+
+    assert vc.main(["build", "--no-s2", "--limit", "2"], **kw) == 0          # partial run (as after a disconnect)
+    assert len(pd.read_csv(out / "window_stats.csv")) == 2
+    assert vc.main(["build", "--no-s2"], **kw) == 0                         # resumes, finishes the rest
+    st = pd.read_csv(out / "window_stats.csv")
+    assert len(st) == 4 and st.invisible_frac_of_flood.max() < 0.05       # synthetic flood is SAR-visible
+    key = pd.read_csv(out / "review_key.csv")
+    assert list(key.window_id) == ["W001", "W002", "W003", "W004"] and set(key.split) == {"train", "val", "test"}
+    page = (out / "review" / "review.html").read_text(encoding="utf-8")
+    assert "W001" in page and "A0_w00" not in page and "train" not in page.split("<script>")[1].split("const KEYS")[0]
+    assert len(list((out / "review" / "img").glob("W*.jpg"))) == 4 and (out / "review_bundle.zip").exists()
+
+    ans = pd.DataFrame({"window_id": key.window_id, "align": "ok", "over": ["none", "major", "none", "minor"],
+                        "under": "none", "invis_lc": "na", "s2": "cloud",
+                        "verdict": ["good", "major", "good", "minor"], "note": ""})
+    ans.to_csv(tmp_path / "answers.csv", index=False)
+    assert vc.main(["summarize", str(tmp_path / "answers.csv")], **kw) == 0
+    s = pd.read_csv(out / "summary_by_split.csv").set_index("split")
+    assert s.n_windows.sum() == 4 and round((s["verdict=good"] * s.n_windows).sum()) == 2
+    assert (out / "summary_by_window.csv").exists() and (out / "summary_by_aoi.csv").exists()

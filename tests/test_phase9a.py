@@ -68,3 +68,8 @@ def test_row_tz_reads_per_aoi_offset():
         utc_offset_h = ""
     assert m.row_tz(R2, cfg) == 7.0
     assert m.RANGE.fullmatch("2025-10-08/2025-10-12")
+
+
+def test_annhon_row_was_moved_inside_the_fpm():
+    r = load_events_v2(V2).fillna("").set_index("aoi_id").loc["VN_2025_ANNHON"]
+    assert 13.12 < float(r.approx_lat) < 16.40 and r.label_file and r.post_date == "2025-11-20"

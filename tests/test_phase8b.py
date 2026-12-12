@@ -39,6 +39,10 @@ def test_build_blind_bundle_resume_and_summarize(tmp_path):
     assert "W001" in page and "A0_w00" not in page and "train" not in page.split("<script>")[1].split("const KEYS")[0]
     assert len(list((out / "review" / "img").glob("W*.jpg"))) == 4 and (out / "review_bundle.zip").exists()
 
+    assert vc.main(["vh"], **kw) == 0
+    vs = pd.read_csv(out / "vh_stats.csv")
+    assert len(vs) == 4 and (vs.invisible_frac_vv_or_vh <= vs.invisible_frac_vv + 1e-9).all()
+    assert len(list((out / "review" / "img").glob("W*_vh.jpg"))) == 4 and (out / "vh_bundle.zip").exists()
     ans = pd.DataFrame({"window_id": key.window_id, "align": "ok", "over": ["none", "major", "none", "minor"],
                         "under": "none", "invis_lc": "na", "s2": "cloud",
                         "verdict": ["good", "major", "good", "minor"], "note": ""})

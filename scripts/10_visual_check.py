@@ -17,6 +17,8 @@ limitation stated in the report.
   build      : python scripts/10_visual_check.py build [--no-s2] [--limit N]
                -> <drive>/outputs/visual_check/review/ (review.html + img/W###.jpg), review_bundle.zip,
                   review_key.csv (hidden key), window_stats.csv.  Re-running skips finished windows.
+  vh         : python scripts/10_visual_check.py vh   (after build; VH supplement, no Earth Engine)
+               -> review/img/W###_vh.jpg, vh_stats.csv, vh_bundle.zip
   summarize  : python scripts/10_visual_check.py summarize <answers.csv>
                -> outputs/visual_check/summary_by_window.csv, summary_by_split.csv, summary_by_aoi.csv
 Pre-specified use (docs/DESIGN_DECISIONS row 26): TRAIN/VAL windows rated "major" overall are the
@@ -344,6 +346,92 @@ def summarize(answers_csv: Path, out_dir: Path) -> int:
     return 0
 
 
+# ------------------------------------------------------------------ VH supplement (added after the first review pass)
+VH_DARK_DB, VH_DARKEN_DB = -22.0, -3.0   # my pick: between train median post_VH of flood (-27) and other land (-16)
+
+
+def make_vh_figure(wid, d, y, t_water, t_darken, path, step):
+    """6 panels: post VH | pre VH | change VH / label on post VH | flood split by VV only | by VV OR VH."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import ListedColormap
+    from matplotlib.patches import Patch
+    valid = y != 255
+    flood = valid & (y == 2)
+    vis_vv = (d["post_VV"] < t_water) | (d["diff_VV"] < t_darken)
+    vis_vh = (d["post_VH"] < VH_DARK_DB) | (d["diff_VH"] < VH_DARKEN_DB)
+    def cat(vis):
+        c = np.zeros(y.shape, np.uint8); c[valid & (y == 1)] = 1; c[flood & vis] = 2; c[flood & ~vis] = 3; c[~valid] = 4
+        return c
+    c_vv, c_any = cat(vis_vv), cat(vis_vv | vis_vh)
+    n = max(int(flood.sum()), 1)
+    st = {"window_id": wid, "flood_frac": flood.sum() / max(valid.sum(), 1),
+          "invisible_frac_vv": float((flood & ~vis_vv).sum() / n) if flood.any() else np.nan,
+          "invisible_frac_vv_or_vh": float((flood & ~(vis_vv | vis_vh)).sum() / n) if flood.any() else np.nan,
+          "seen_by_vh_only_frac": float((flood & ~vis_vv & vis_vh).sum() / n) if flood.any() else np.nan}
+    post, pre, diff = (block(d[k], step) for k in ("post_VH", "pre_VH", "diff_VH"))
+    ys = block(y, step, "sub")
+    fig, ax = plt.subplots(2, 3, figsize=(12, 8.8), dpi=DISPLAY / 4, layout="constrained")
+    gray = dict(cmap="gray", vmin=-30, vmax=-5, interpolation="nearest")
+    ax[0, 0].imshow(post, **gray); ax[0, 0].set_title("post VH (dB, -30..-5)")
+    ax[0, 1].imshow(pre, **gray); ax[0, 1].set_title("pre VH (dB, -30..-5)")
+    ax[0, 2].imshow(diff, cmap="RdBu", vmin=-10, vmax=10, interpolation="nearest")
+    ax[0, 2].set_title("change post - pre VH (red = darker, -10..+10 dB)")
+    ax[1, 0].imshow(post, **gray)
+    ov = np.zeros(ys.shape + (4,))
+    ov[ys == 2] = (0.95, 0.45, 0.05, 0.5); ov[ys == 1] = (0.1, 0.35, 0.85, 0.5); ov[ys == 255] = (1, 1, 1, 0.6)
+    ax[1, 0].imshow(ov, interpolation="nearest"); ax[1, 0].set_title("label on post VH (orange flood, blue permanent)")
+    cmap = ListedColormap(["#d9d9d9", "#2171b5", "#41ab5d", "#e31a1c", "#ffffff"])
+    fmt = lambda v: "n/a" if np.isnan(v) else f"{v:.0%}"
+    ax[1, 1].imshow(block(c_vv, step, "sub"), cmap=cmap, vmin=-0.5, vmax=4.5, interpolation="nearest")
+    ax[1, 1].set_title(f"VV only: red = no water signal ({fmt(st['invisible_frac_vv'])})")
+    ax[1, 2].imshow(block(c_any, step, "sub"), cmap=cmap, vmin=-0.5, vmax=4.5, interpolation="nearest")
+    ax[1, 2].set_title(f"VV or VH: red = no water signal ({fmt(st['invisible_frac_vv_or_vh'])})")
+    ax[1, 2].legend(handles=[Patch(color=c, label=l) for c, l in zip(["#2171b5", "#41ab5d", "#e31a1c"],
+                    ["permanent", "flood, SAR sees water", "flood, NO SAR water signal"])],
+                    loc="lower left", fontsize=6.5, framealpha=0.85)
+    for a in ax.flat:
+        a.set_xticks([]); a.set_yticks([]); a.title.set_fontsize(8.5)
+    fig.suptitle(f"{wid} (VH)  |  flood labelled {st['flood_frac']:.1%}  |  VH dark < {VH_DARK_DB:g} dB, "
+                 f"darkened < {VH_DARKEN_DB:g} dB  |  seen by VH only {fmt(st['seen_by_vh_only_frac'])}", fontsize=10)
+    fig.savefig(path, format="jpg", pil_kwargs={"quality": 85}); plt.close(fig)
+    return st
+
+
+def build_vh(cfg, stacks: Path, out_dir: Path) -> int:
+    """VH supplement for every window in review_key.csv: img/W###_vh.jpg, vh_stats.csv, vh_bundle.zip.
+    Leaves review.html and the main images untouched (window ids and answers stay valid)."""
+    import rasterio
+    import zipfile
+    key = pd.read_csv(out_dir / "review_key.csv", dtype=str)
+    img_dir = out_dir / "review" / "img"; img_dir.mkdir(parents=True, exist_ok=True)
+    t_water = float(d09.find_params(cfg).get("change_t_water_db", -15.0))
+    stats_path = out_dir / "vh_stats.csv"
+    rows = pd.read_csv(stats_path).to_dict("records") if stats_path.exists() else []
+    done = {r["window_id"] for r in rows}
+    for k in key.itertuples(index=False):
+        out = img_dir / f"{k.window_id}_vh.jpg"
+        if k.window_id in done and out.exists():
+            continue
+        st, lb = stacks / f"{k.name}.tif", stacks / f"{k.name}_label.tif"
+        if not (st.exists() and lb.exists()):
+            print(f"[missing] {k.window_id}"); continue
+        with rasterio.open(st) as s, rasterio.open(lb) as l:
+            x, y = s.read(), l.read(1)
+        d = decode(x, cfg["export"]["bands"], cfg["export"])
+        rows = [r for r in rows if r["window_id"] != k.window_id]
+        rows.append(make_vh_figure(k.window_id, d, y, t_water, -3.0, out, max(1, y.shape[0] // DISPLAY)))
+        pd.DataFrame(rows).to_csv(stats_path, index=False)
+        print(f"{k.window_id}_vh done ({len(rows)}/{len(key)})")
+    with zipfile.ZipFile(out_dir / "vh_bundle.zip", "w", zipfile.ZIP_DEFLATED) as z:
+        for f in sorted(img_dir.glob("W*_vh.jpg")):
+            z.write(f, f"img/{f.name}")
+        z.write(stats_path, "vh_stats.csv")
+    print(f"\n{len(rows)}/{len(key)} VH images. Download {out_dir / 'vh_bundle.zip'}")
+    return 0
+
+
 def main(argv=None, stacks=None, out_dir=None, manifest=None, events=None) -> int:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -351,6 +439,7 @@ def main(argv=None, stacks=None, out_dir=None, manifest=None, events=None) -> in
     b.add_argument("--no-s2", action="store_true")
     b.add_argument("--limit", type=int, default=0, help="build at most N new windows this run (0 = all)")
     b.add_argument("--days", type=int, default=3, help="Sentinel-2 search window +- days around the SAR post scene")
+    sub.add_parser("vh", help="VH supplement images for every window (no Earth Engine)")
     s = sub.add_parser("summarize")
     s.add_argument("answers", type=Path)
     args = ap.parse_args(argv)
@@ -361,6 +450,8 @@ def main(argv=None, stacks=None, out_dir=None, manifest=None, events=None) -> in
     if args.cmd == "summarize":
         return summarize(args.answers, out_dir)
     stacks = stacks or drive.parent / cfg["project"]["gee_export_folder"]
+    if args.cmd == "vh":
+        return build_vh(cfg, stacks, out_dir)
     manifest = manifest or ROOT / cfg["paths"]["outputs"] / "phase2_manifest.csv"
     events = events or ROOT / cfg["paths"]["events_csv"]
     return build(args, cfg, stacks, out_dir, manifest, events, use_s2=not args.no_s2)

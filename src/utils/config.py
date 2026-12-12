@@ -98,6 +98,108 @@ def validate_events(df: pd.DataFrame, min_split_distance_km: float = 50.0) -> li
     return problems
 
 
+# ---------------------------------------------------------------------------
+# v2 catalog (configs/events_v2.csv): one train/val POOL split by grouped K-fold,
+# plus a held-out TEST of news-confirmed events. v1 columns are kept unchanged.
+# ---------------------------------------------------------------------------
+V2_SPLITS = {"pool", "test", "exclude"}
+V2_EXTRA_COLUMNS = ["split_v2", "utc_offset_h", "news_ref", "verify_todo", "priority"]
+
+
+def load_events_v2(path: str | Path = "configs/events_v2.csv") -> pd.DataFrame:
+    return load_events(path)
+
+
+def _active(df: pd.DataFrame) -> pd.DataFrame:
+    return df[(df["status"] != "excluded") & (df["split_v2"] != "exclude")]
+
+
+def site_clusters(df: pd.DataFrame, km: float = 50.0, windows: pd.DataFrame | None = None) -> dict[str, str]:
+    """Group AOIs that share a landscape: single-linkage on distance < km.
+
+    Distance between two AOIs = min distance between their window centres when `windows`
+    (columns aoi_id, lon, lat) has both AOIs, otherwise between their approx centres.
+    Returns {aoi_id: cluster_id}; cluster_id = alphabetically first aoi_id of the cluster.
+    Used as the GROUP of the K-fold, so the same place in different years never sits in
+    both the training and the validation fold.
+    """
+    ids = df["aoi_id"].tolist()
+    pts = {r.aoi_id: [(float(r.approx_lon), float(r.approx_lat))] for r in df.itertuples()}
+    if windows is not None and len(windows):
+        for a, g in windows.groupby("aoi_id"):
+            if a in pts:
+                pts[a] = list(zip(g["lon"].astype(float), g["lat"].astype(float)))
+    parent = {a: a for a in ids}
+
+    def find(a):
+        while parent[a] != a:
+            parent[a] = parent[parent[a]]
+            a = parent[a]
+        return a
+
+    for i, a in enumerate(ids):
+        for b in ids[i + 1:]:
+            d = min(_haversine_km(x1, y1, x2, y2) for x1, y1 in pts[a] for x2, y2 in pts[b])
+            if d < km:
+                ra, rb = find(a), find(b)
+                if ra != rb:
+                    parent[max(ra, rb)] = min(ra, rb)
+    return {a: find(a) for a in ids}
+
+
+def validate_events_v2(df: pd.DataFrame, min_km: float = 50.0, pool_windows: pd.DataFrame | None = None,
+                       min_test_aoi: int = 10) -> list[str]:
+    """Problems in the v2 catalog (empty list = consistent).
+
+    * split_v2 in {pool, test, exclude}; utc_offset_h numeric for active rows
+    * no storm group in both pool and test (test events must be new storms)
+    * every test AOI >= min_km from every pool AOI centre and, when given, every pool window centre
+    * at least min_test_aoi active test AOIs
+    """
+    problems: list[str] = []
+    missing = [c for c in REQUIRED_EVENT_COLUMNS + V2_EXTRA_COLUMNS if c not in df.columns]
+    if missing:
+        return [f"missing columns: {missing}"]
+    dup = df["aoi_id"][df["aoi_id"].duplicated()].tolist()
+    if dup:
+        problems.append(f"duplicate aoi_id: {dup}")
+    bad = df.loc[~df["split_v2"].isin(V2_SPLITS), "aoi_id"].tolist()
+    if bad:
+        problems.append(f"invalid split_v2 for: {bad}")
+    bad_status = df.loc[~df["status"].isin(VALID_STATUS), "aoi_id"].tolist()
+    if bad_status:
+        problems.append(f"invalid status for: {bad_status}")
+
+    act = _active(df)
+    tz = pd.to_numeric(act["utc_offset_h"], errors="coerce")
+    if tz.isna().any():
+        problems.append(f"utc_offset_h missing/non-numeric for: {act.loc[tz.isna(), 'aoi_id'].tolist()}")
+
+    sg = act[act["storm_group"].fillna("") != ""].groupby("storm_group")["split_v2"].nunique()
+    shared = sg[sg > 1].index.tolist()
+    if shared:
+        problems.append(f"storm group in both pool and test: {shared}")
+
+    pool, test = act[act.split_v2 == "pool"], act[act.split_v2 == "test"]
+    close = []
+    for t in test.itertuples():
+        tx, ty = float(t.approx_lon), float(t.approx_lat)
+        for p in pool.itertuples():
+            d = _haversine_km(tx, ty, float(p.approx_lon), float(p.approx_lat))
+            if d < min_km:
+                close.append(f"{t.aoi_id}~{p.aoi_id} {d:.0f} km")
+        if pool_windows is not None and len(pool_windows):
+            d = min(_haversine_km(tx, ty, float(x), float(y)) for x, y in zip(pool_windows["lon"], pool_windows["lat"]))
+            if d < min_km:
+                close.append(f"{t.aoi_id}~pool window {d:.0f} km")
+    if close:
+        problems.append(f"test AOIs closer than {min_km} km to the pool: {close}")
+
+    if len(test) < min_test_aoi:
+        problems.append(f"only {len(test)} active test AOIs (< {min_test_aoi})")
+    return problems
+
+
 def split_summary(df: pd.DataFrame) -> pd.DataFrame:
     usable = df[df["status"] != "excluded"]
     return (usable.groupby("proposed_split")

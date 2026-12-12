@@ -56,7 +56,7 @@ def groups_table(ev: pd.DataFrame, windows: pd.DataFrame | None, km: float) -> p
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--events", default="configs/events_v2.csv")
-    ap.add_argument("--folds", type=int, default=10)
+    ap.add_argument("--folds", type=int, default=8)
     ap.add_argument("--km", type=float, default=50.0)
     args = ap.parse_args(argv)
 

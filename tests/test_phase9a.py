@@ -23,7 +23,7 @@ def test_v1_catalog_untouched_and_all_v1_active_aois_in_pool():
 def test_storm_shared_between_pool_and_test_is_caught():
     ev = load_events_v2(V2).fillna("")
     bad = ev.copy()
-    bad.loc[bad.aoi_id == "VN_2025_TUYHOA", "storm_group"] = "YAGI_2024"
+    bad.loc[bad.aoi_id == "VN_2025_ANNHON", "storm_group"] = "YAGI_2024"
     assert any("storm group in both" in p for p in validate_events_v2(bad))
 
 

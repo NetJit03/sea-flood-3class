@@ -1,9 +1,12 @@
+import importlib.util
+import pytest
 import sys
 from pathlib import Path
 
 import pandas as pd
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
 from src.utils import load_events_v2, site_clusters, validate_events_v2  # noqa: E402
 
 V2 = "configs/events_v2.csv"
@@ -99,3 +102,32 @@ def test_split_of_and_tz_for_v2_rows():
     r = next(ev.loc[["MM_2026_HINTHADA"]].itertuples(index=False))
     assert m.split_of(r) == "test"
     assert m.chk.row_tz(r, {"sentinel1": {"local_utc_offset_hours": 7}}) == 6.5
+
+
+def test_ph_test_labels_and_cebu_dropped():
+    ev = load_events_v2(ROOT / "configs" / "events_v2.csv").set_index("aoi_id")
+    for a, f in [("PH_2025_CAGAYAN", "20251109_Flood_S1C.shp"), ("PH_2026_PAMPANGA", "20260831_Flood_S1C_B1B5.shp")]:
+        r = ev.loc[a]
+        assert r.label_file.endswith(f) and r.label_filter == "all" and r.status != "excluded"
+        assert r.extent_rule == "S1footprint_x_labelbbox" and len(r.aoi_bbox.split(",")) == 4
+    assert ev.loc["PH_2025_CEBU", "status"] == "excluded"
+    t = ev[(ev.split_v2 == "test") & (ev.status != "excluded")]
+    assert len(t) == 10 and (t.label_file != "").all()
+
+
+def test_export_append_keeps_other_aois(tmp_path):
+    import geopandas as gpd
+    from shapely.geometry import box
+    spec = importlib.util.spec_from_file_location("exp", ROOT / "gee" / "02_export_windows.py")
+    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+    old = pd.DataFrame({"aoi_id": ["A", "A", "B"], "name": ["A_w00", "A_w01", "B_w00"], "task_id": ["t1", "t2", "t3"]})
+    old.to_csv(tmp_path / "phase2_v2test_manifest.csv", index=False)
+    new = pd.DataFrame({"aoi_id": ["B", "C"], "name": ["B_w05", "C_w00"], "task_id": ["n1", "n2"]})
+    got = m.merge_outputs(tmp_path, "_v2test", ["B", "C"], new, "manifest.csv")
+    assert sorted(got.name) == ["A_w00", "A_w01", "B_w05", "C_w00"]
+    g = gpd.GeoDataFrame({"aoi_id": ["A"], "name": ["A_w00"]}, geometry=[box(0, 0, 1, 1)], crs=4326)
+    g.to_file(tmp_path / "phase2_v2test_windows.geojson", driver="GeoJSON")
+    ng = gpd.GeoDataFrame({"aoi_id": ["C"], "name": ["C_w00"]}, geometry=[box(2, 0, 3, 1)], crs=4326)
+    assert len(m.merge_outputs(tmp_path, "_v2test", ["C"], ng, "windows.geojson")) == 2
+    with pytest.raises(SystemExit):
+        m.merge_outputs(tmp_path, "_v2test", ["C"], pd.DataFrame({"aoi_id": ["C"], "name": ["A_w00"]}), "manifest.csv")

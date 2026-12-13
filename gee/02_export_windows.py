@@ -143,6 +143,20 @@ def build_stack(ee, cfg, region, row, pre_days: list[date]):
     return img.select(ex["bands"]), post_col
 
 
+def merge_outputs(out: Path, tag: str, aois: list[str], new, kind: str):
+    """--append: keep the other AOIs already in phase2{tag}_{kind}; replace only `aois`."""
+    old_p = out / f"phase2{tag}_{kind}"
+    if not old_p.exists():
+        return new
+    old = gpd.read_file(old_p) if kind.endswith("geojson") else pd.read_csv(old_p, dtype={"task_id": str})
+    old = old[~old.aoi_id.isin(aois)]
+    clash = set(old["name"]) & set(new["name"]) if "name" in old and "name" in new else set()
+    if clash:
+        raise SystemExit(f"window names already in {old_p.name}: {sorted(clash)[:5]}")
+    print(f"--append: kept {len(old)} rows of other AOIs in {old_p.name}")
+    return pd.concat([old, new], ignore_index=True)
+
+
 def plan_aoi(ee, cfg, row, labels_root: Path, wcfg: dict, pre_max_default: int, max_eval: int | None = None):
     s1 = cfg["sentinel1"]
     label = read_label(labels_root / row.label_file, row.label_filter)
@@ -190,6 +204,8 @@ def main() -> int:
     ap.add_argument("--project", required=True)
     ap.add_argument("--aoi", nargs="*", default=None)
     ap.add_argument("--dry-run", action="store_true", help="plan windows only, no export")
+    ap.add_argument("--append", action="store_true",
+                    help="with --aoi: add these AOIs to the existing phase2{tag}_* outputs instead of replacing them")
     ap.add_argument("--start", action="store_true", help="start the GEE export tasks")
     ap.add_argument("--max-tasks", type=int, default=None, help="start at most N tasks (testing)")
     ap.add_argument("--events", default=None, help="catalog CSV (default: config paths.events_csv)")
@@ -237,11 +253,17 @@ def main() -> int:
     out = ROOT / cfg["paths"]["outputs"]
     out.mkdir(parents=True, exist_ok=True)
     T = args.tag
-    allw.to_file(out / f"phase2{T}_windows.geojson", driver="GeoJSON")
-    gpd.GeoDataFrame(extents, crs=4326).to_file(out / f"phase2{T}_aoi_extents.geojson", driver="GeoJSON")
+    if args.append and not args.aoi:
+        raise SystemExit("--append needs --aoi")
+
+    def merged(new, kind):
+        return merge_outputs(out, T, args.aoi, new, kind) if args.append else new
+
+    merged(allw, "windows.geojson").to_file(out / f"phase2{T}_windows.geojson", driver="GeoJSON")
+    merged(gpd.GeoDataFrame(extents, crs=4326), "aoi_extents.geojson").to_file(out / f"phase2{T}_aoi_extents.geojson", driver="GeoJSON")
 
     if args.dry_run or not args.start:
-        allw.drop(columns="geometry").to_csv(out / f"phase2{T}_manifest.csv", index=False)
+        merged(allw.drop(columns="geometry"), "manifest.csv").to_csv(out / f"phase2{T}_manifest.csv", index=False)
         print(f"Dry run: nothing exported. Saved outputs/phase2{T}_windows.geojson, phase2{T}_aoi_extents.geojson, phase2{T}_manifest.csv")
         return 0
 
@@ -264,7 +286,7 @@ def main() -> int:
         task_ids.append(task.id)
         print(f"started {w['name']} -> {task.id}")
     allw["task_id"] = task_ids
-    allw.drop(columns="geometry").to_csv(out / f"phase2{T}_manifest.csv", index=False)
+    merged(allw.drop(columns="geometry"), "manifest.csv").to_csv(out / f"phase2{T}_manifest.csv", index=False)
     print(f"Drive folder: {export_folder}")
     print(f"Started {sum(bool(t) for t in task_ids)} tasks. Monitor: https://code.earthengine.google.com/tasks")
     return 0

@@ -130,3 +130,22 @@ def test_cv_smoke_folds_train_summary_final(tmp_path, monkeypatch):
 def test_config_v2_block():
     cfg = load_config()
     assert cfg["cv"]["k"] == 10 and cfg["train_v2"]["loss"] == "ce_lovasz" and cfg["train_v2"]["f_beta"] == 2.0
+
+
+def test_check_manifest_against_stacks(tmp_path):
+    pytest.importorskip("rasterio")
+    t34 = _load("test_phase34", "tests")
+    st = tmp_path / "stacks"; st.mkdir()
+    t34._window(st, "A_w00", seed=1)          # origin 600000, 1600000 (see helper)
+    t34._window(st, "A_w01", seed=2)
+    m = pd.DataFrame({"name": ["A_w00", "A_w01", "B_w00"], "aoi_id": ["A", "A", "B"],
+                      "xmin": [600000, 600000, 0], "ymax": [1600000, 1600000, 0]})
+    m.to_csv(tmp_path / "phase2_x_manifest.csv", index=False)
+    chk = _load("03c_check_manifest")
+    assert chk.main(["--tag", "_x"], stacks=st, outputs=tmp_path) == 0      # B_w00 not exported yet: fine
+    m.loc[1, "xmin"] = 650000
+    m.to_csv(tmp_path / "phase2_x_manifest.csv", index=False)
+    assert chk.main(["--tag", "_x"], stacks=st, outputs=tmp_path) == 1      # bounds differ
+    m.iloc[:1].to_csv(tmp_path / "phase2_x_manifest.csv", index=False)
+    m.loc[1, "xmin"] = 600000
+    assert chk.main(["--tag", "_x"], stacks=st, outputs=tmp_path) == 1      # A_w01 on Drive but not in manifest

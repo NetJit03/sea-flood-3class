@@ -43,6 +43,10 @@ def test_build_blind_bundle_resume_and_summarize(tmp_path):
     vs = pd.read_csv(out / "vh_stats.csv")
     assert len(vs) == 4 and (vs.invisible_frac_vv_or_vh <= vs.invisible_frac_vv + 1e-9).all()
     assert len(list((out / "review" / "img").glob("W*_vh.jpg"))) == 4 and (out / "vh_bundle.zip").exists()
+    import zipfile
+    names = zipfile.ZipFile(out / "review_bundle.zip").namelist()
+    assert "img/W001_vh.jpg" in names and "review.html" in names
+    assert '"vh": "img/W001_vh.jpg"' in (out / "review" / "review.html").read_text(encoding="utf-8")
     ans = pd.DataFrame({"window_id": key.window_id, "align": "ok", "over": ["none", "major", "none", "minor"],
                         "under": "none", "invis_lc": "na", "s2": "cloud",
                         "verdict": ["good", "major", "good", "minor"], "note": ""})

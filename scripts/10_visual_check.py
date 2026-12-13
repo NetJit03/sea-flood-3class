@@ -217,6 +217,7 @@ textarea{{width:100%;height:60px}}button{{margin:4px 4px 4px 0;padding:6px 10px}
 <div id="img"><a id="full" target="_blank"><img id="pic"></a></div>
 <div id="side"><h3 id="wid"></h3><div id="prog"></div>
 <p><a id="gmaps" target="_blank">เปิด Google Maps (ภาพดาวเทียมความละเอียดสูง) ที่จุดกึ่งกลาง window</a></p>
+<p id="vhrow"><button id="vhbtn" onclick="toggleVH()">สลับดูภาพ VH</button> <a id="vhlink" target="_blank">เปิดภาพ VH ในแท็บใหม่</a></p>
 {''.join(qhtml)}
 <div class="q"><div class="qt">หมายเหตุ</div><textarea id="note"></textarea></div>
 <button onclick="go(-1)">&larr; ก่อนหน้า</button><button onclick="go(1)">ถัดไป &rarr;</button>
@@ -226,13 +227,18 @@ textarea{{width:100%;height:60px}}button{{margin:4px 4px 4px 0;padding:6px 10px}
 <script>
 const ITEMS={json.dumps(items)};const KEYS={json.dumps([k for k, _, _ in QUESTIONS])};
 const STORE="vc_answers_v1";let A={{}};try{{A=JSON.parse(localStorage.getItem(STORE)||"{{}}")}}catch(e){{}}
-let i=0;
+let i=0,vh=false;
+function toggleVH(){{const it=ITEMS[i];if(!it.vh)return;vh=!vh;const src=vh?it.vh:it.img;
+document.getElementById("pic").src=src;document.getElementById("full").href=src;
+document.getElementById("vhbtn").textContent=vh?"กลับไปภาพหลัก (VV)":"สลับดูภาพ VH"}}
 function save(){{const id=ITEMS[i].id;const r={{}};KEYS.forEach(k=>{{const e=document.querySelector('input[name="'+k+'"]:checked');r[k]=e?e.value:""}});
 r.note=document.getElementById("note").value;A[id]=r;try{{localStorage.setItem(STORE,JSON.stringify(A))}}catch(e){{}};prog()}}
 function done(id){{const r=A[id];return r&&KEYS.every(k=>r[k])}}
 function prog(){{document.getElementById("prog").textContent="ตอบครบแล้ว "+ITEMS.filter(x=>done(x.id)).length+" / "+ITEMS.length+" window"}}
 function show(){{const it=ITEMS[i];document.getElementById("wid").textContent=it.id+"  ("+(i+1)+"/"+ITEMS.length+")";
-document.getElementById("pic").src=it.img;document.getElementById("full").href=it.img;document.getElementById("gmaps").href=it.gmaps;
+vh=false;document.getElementById("pic").src=it.img;document.getElementById("full").href=it.img;document.getElementById("gmaps").href=it.gmaps;
+document.getElementById("vhrow").style.display=it.vh?"":"none";if(it.vh){{document.getElementById("vhlink").href=it.vh;
+document.getElementById("vhbtn").textContent="สลับดูภาพ VH"}}
 const r=A[it.id]||{{}};KEYS.forEach(k=>document.querySelectorAll('input[name="'+k+'"]').forEach(e=>e.checked=(e.value===r[k])));
 document.getElementById("note").value=r.note||"";prog();document.getElementById("img").scrollTop=0}}
 function go(d){{save();i=(i+d+ITEMS.length)%ITEMS.length;show()}}
@@ -245,6 +251,23 @@ document.addEventListener("keydown",e=>{{if(e.target.tagName==="TEXTAREA")return
 show();
 </script></body></html>"""
     (review_dir / "review.html").write_text(page, encoding="utf-8")
+
+
+def review_items(out_dir: Path) -> list[dict]:
+    """Page items in review_key order; adds the VH image when `vh` has made it."""
+    key = pd.read_csv(out_dir / "review_key.csv", dtype=str)
+    st = pd.read_csv(out_dir / "window_stats.csv").set_index("window_id")
+    img = out_dir / "review" / "img"
+    items = []
+    for w in key.window_id:
+        if w not in st.index or not (img / f"{w}.jpg").exists():
+            continue
+        it = {"id": w, "img": f"img/{w}.jpg",
+              "gmaps": f"https://www.google.com/maps/@{st.loc[w, 'lat']:.5f},{st.loc[w, 'lon']:.5f},13z/data=!3m1!1e3"}
+        if (img / f"{w}_vh.jpg").exists():
+            it["vh"] = f"img/{w}_vh.jpg"
+        items.append(it)
+    return items
 
 
 # ------------------------------------------------------------------ commands
@@ -303,10 +326,7 @@ def build(args, cfg, stacks: Path, out_dir: Path, manifest: Path, events: Path, 
         pd.DataFrame(rows).to_csv(stats_path, index=False)       # incremental: survives a disconnect
         n_new += 1
         print(f"{k.window_id} done ({len(rows)}/{len(key)})" + ("" if s2 else "  [no S2]"))
-    st_df = pd.DataFrame(rows).set_index("window_id") if rows else pd.DataFrame()
-    items = [{"id": w, "img": f"img/{w}.jpg",
-              "gmaps": f"https://www.google.com/maps/@{st_df.loc[w, 'lat']:.5f},{st_df.loc[w, 'lon']:.5f},13z/data=!3m1!1e3"}
-             for w in key.window_id if w in st_df.index]
+    items = review_items(out_dir) if rows else []
     write_html(review_dir, items)
     shutil.make_archive(str(out_dir / "review_bundle"), "zip", review_dir)
     print(f"\n{len(items)}/{len(key)} windows ready. Download {out_dir / 'review_bundle.zip'}, unzip, open review.html.")
@@ -431,7 +451,12 @@ def build_vh(cfg, stacks: Path, out_dir: Path) -> int:
         for f in sorted(img_dir.glob("*_vh.jpg")):
             z.write(f, f"img/{f.name}")
         z.write(stats_path, "vh_stats.csv")
-    print(f"\n{len(rows)}/{len(key)} VH images. Download {out_dir / 'vh_bundle.zip'}")
+    if (out_dir / "window_stats.csv").exists():        # one bundle with the VH toggle in review.html
+        write_html(out_dir / "review", review_items(out_dir))
+        shutil.copy(stats_path, out_dir / "review" / "vh_stats.csv")
+        shutil.make_archive(str(out_dir / "review_bundle"), "zip", out_dir / "review")
+    print(f"\n{len(rows)}/{len(key)} VH images. Download {out_dir / 'review_bundle.zip'} "
+          "(main + VH images, review.html has a VH button)")
     return 0
 
 

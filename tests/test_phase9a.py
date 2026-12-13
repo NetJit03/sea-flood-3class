@@ -73,3 +73,29 @@ def test_row_tz_reads_per_aoi_offset():
 def test_annhon_row_was_moved_inside_the_fpm():
     r = load_events_v2(V2).fillna("").set_index("aoi_id").loc["VN_2025_ANNHON"]
     assert 13.12 < float(r.approx_lat) < 16.40 and r.label_file and r.post_date == "2025-11-20"
+
+
+def _gee_mod():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("exp02", Path(__file__).resolve().parents[1] / "gee" / "02_export_windows.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def test_v2_export_selects_locked_test_rows_with_labels_only():
+    m = _gee_mod()
+    ev = load_events_v2(V2).fillna("")
+    sel = m.select_rows(ev, "test")
+    assert set(sel.split_v2) == {"test"} and (sel.label_file != "").all() and (sel.status != "excluded").all()
+    assert "TH_2026_BKK_EAST" in set(sel.aoi_id) and "VN_2025_ANNHON" not in set(sel.aoi_id)
+    v1 = pd.read_csv("configs/events.csv", dtype=str).fillna("")
+    assert set(m.select_rows(v1).status) == {"ready"}
+
+
+def test_split_of_and_tz_for_v2_rows():
+    m = _gee_mod()
+    ev = load_events_v2(V2).fillna("").set_index("aoi_id", drop=False)
+    r = next(ev.loc[["MM_2026_HINTHADA"]].itertuples(index=False))
+    assert m.split_of(r) == "test"
+    assert m.chk.row_tz(r, {"sentinel1": {"local_utc_offset_hours": 7}}) == 6.5

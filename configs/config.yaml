@@ -80,6 +80,7 @@ windows:
   max_per_aoi: 10             # caps big AOIs so no single AOI dominates
   n_low_per_aoi: 2            # low-flood tiles per AOI (dry land / permanent water), train only
   max_per_aoi_eval: 12        # val/test: stratified sample keeping the AOI's real flood prevalence
+  max_per_aoi_test_v2: 4      # v2 locked test: ~10 AOIs x 4 = ~40 windows (user target)
   min_gap_km_between_splits: 2  # train/val windows closer than this to a more protected split are dropped
   seed: 42
 

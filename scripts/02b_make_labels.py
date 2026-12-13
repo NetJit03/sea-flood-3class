@@ -8,9 +8,11 @@ outputs/phase2_label_stats.csv (descriptive statistics for the report).
 
 Usage (Colab, after all tasks show COMPLETED):
     python scripts/02b_make_labels.py
+    python scripts/02b_make_labels.py --events configs/events_v2.csv --tag _v2test   # v2 test windows
 """
 from __future__ import annotations
 
+import argparse
 import sys
 from pathlib import Path
 
@@ -24,14 +26,19 @@ from src.data.labels import build_label, class_counts, qa_stats, quicklook  # no
 from src.utils import load_config  # noqa: E402
 
 
-def main() -> int:
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--events", default=None)
+    ap.add_argument("--tag", default="", help="same tag as gee/02_export_windows.py (manifest + Drive folder)")
+    args = ap.parse_args(argv)
     cfg = load_config()
     out = ROOT / cfg["paths"]["outputs"]
-    man = pd.read_csv(out / "phase2_manifest.csv", dtype=str).fillna("")
-    ext = gpd.read_file(out / "phase2_aoi_extents.geojson").set_index("aoi_id")
-    ev = pd.read_csv(ROOT / cfg["paths"]["events_csv"], dtype=str).fillna("").set_index("aoi_id")
+    T = args.tag
+    man = pd.read_csv(out / f"phase2{T}_manifest.csv", dtype=str).fillna("")
+    ext = gpd.read_file(out / f"phase2{T}_aoi_extents.geojson").set_index("aoi_id")
+    ev = pd.read_csv(ROOT / (args.events or cfg["paths"]["events_csv"]), dtype=str).fillna("").set_index("aoi_id")
     drive = Path(cfg["project"]["drive_root"]).parent          # .../MyDrive
-    stacks = drive / cfg["project"]["gee_export_folder"]
+    stacks = drive / (cfg["project"]["gee_export_folder"] + T)
     labels_root = Path(cfg["project"]["drive_root"]) / "data" / "labels_vector"
     thr = cfg["label"]["permanent_water"]["threshold_pct"]
 
@@ -59,7 +66,7 @@ def main() -> int:
             arr = src.read()
         q = qa_stats(arr, y, cfg["export"]["bands"], cfg["export"]["nodata"],
                      cfg["label"]["pre_water_db"], cfg["export"]["db_scale_factor"])
-        ql_dir = Path(cfg["project"]["drive_root"]) / "outputs" / "quicklooks"
+        ql_dir = Path(cfg["project"]["drive_root"]) / "outputs" / f"quicklooks{T}"
         ql_dir.mkdir(parents=True, exist_ok=True)
         quicklook(arr, y, cfg["export"]["bands"], cfg["export"]["nodata"],
                   f"{w.name} | {w.split} | {w.label_quality}", str(ql_dir / f"{w.name}.png"))
@@ -71,7 +78,7 @@ def main() -> int:
               f"nDry={q['n_pre_dry_mean']:.1f} range_ok={q['range_ok']}")
 
     stats = pd.DataFrame(rows)
-    stats.to_csv(out / "phase2_label_stats.csv", index=False)
+    stats.to_csv(out / f"phase2{T}_label_stats.csv", index=False)
     if len(stats):
         print("\nPixels per split and class:")
         print(stats.groupby("split")[["other", "permanent", "flood", "ignore"]].sum().to_string())
@@ -81,7 +88,7 @@ def main() -> int:
               .agg({"pre_water_in_flood": "mean", "n_pre_dry_mean": "mean", "n_pre_dry_zero_frac": "mean",
                     "n_pre_dry_zero_in_flood": "mean", "n_pre_dry_zero_in_other": "mean", "range_ok": "all"})
               .round(3).to_string())
-    print(f"Quicklooks: {Path(cfg['project']['drive_root']) / 'outputs' / 'quicklooks'}")
+    print(f"Quicklooks: {Path(cfg['project']['drive_root']) / 'outputs' / f'quicklooks{T}'}")
     if missing:
         print(f"\n{len(missing)} stacks not found yet (export still running?): {missing[:10]}")
     return 0

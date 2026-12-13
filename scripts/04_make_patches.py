@@ -8,6 +8,8 @@ Outputs: <drive_root>/data/patches/<split>/<name>.npz   (X int16 [N,10,256,256],
          <drive_root>/outputs/figures/phase3_*.png     (histograms by class, class share per split)
 
 Usage (Colab, after 02b):  python scripts/04_make_patches.py
+v2 test windows (no norm stats, nothing of v1 overwritten):
+    python scripts/04_make_patches.py --tag _v2test      # -> data/patches_v2test/test/*.npz
 """
 from __future__ import annotations
 
@@ -30,17 +32,17 @@ DESC_CH = ["post_VV", "post_VH", "pre_VV", "diff_VV", "diff_VH", "hand", "slope"
 
 
 def main(stacks: Path | None = None, patches_root: Path | None = None, out: Path | None = None,
-         fig_dir: Path | None = None) -> int:
+         fig_dir: Path | None = None, tag: str = "") -> int:
     cfg = load_config()
     set_seed(cfg["train"]["seeds"][0])
     pc, ex = cfg["patch"], cfg["export"]
     bands = ex["bands"]
     drive_root = Path(cfg["project"]["drive_root"])
-    stacks = stacks or drive_root.parent / cfg["project"]["gee_export_folder"]
-    patches_root = patches_root or drive_root / "data" / "patches"
+    stacks = stacks or drive_root.parent / (cfg["project"]["gee_export_folder"] + tag)
+    patches_root = patches_root or drive_root / "data" / f"patches{tag}"
     out = out or ROOT / cfg["paths"]["outputs"]
     fig_dir = fig_dir or drive_root / "outputs" / "figures"
-    man = pd.read_csv(out / "phase2_manifest.csv", dtype=str).fillna("")
+    man = pd.read_csv(out / f"phase2{tag}_manifest.csv", dtype=str).fillna("")
 
     rng = np.random.default_rng(0)
     norm_samples = {c: [] for c in CHANNELS}
@@ -80,7 +82,13 @@ def main(stacks: Path | None = None, patches_root: Path | None = None, out: Path
 
     out.mkdir(parents=True, exist_ok=True)
     cnt_df = pd.DataFrame(counts)
-    cnt_df.to_csv(out / "phase3_class_counts.csv", index=False)
+    cnt_df.to_csv(out / f"phase3{tag}_class_counts.csv", index=False)
+    if tag and not norm_samples["post_VV"]:
+        # evaluation-only windows (e.g. v2 test): no normalisation statistics from them, by design
+        if len(cnt_df):
+            print(cnt_df.groupby("aoi_id")[["n_patches", "other", "permanent", "flood", "ignore"]].sum().to_string())
+        print(f"Saved {len(cnt_df)} windows -> {patches_root}; no train windows, norm stats untouched")
+        return 0
     if not norm_samples["post_VV"]:
         print("No training windows found - run 02b first.", f"missing: {missing[:5]}")
         return 1
@@ -147,4 +155,7 @@ def _figures(desc_samples, share, fig_dir: Path) -> None:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    import argparse
+    _ap = argparse.ArgumentParser()
+    _ap.add_argument("--tag", default="")
+    raise SystemExit(main(tag=_ap.parse_args().tag))

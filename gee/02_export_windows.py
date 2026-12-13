@@ -16,6 +16,13 @@ Usage (Colab):
     python gee/02_export_windows.py --project ID --dry-run           # windows + volume only
     python gee/02_export_windows.py --project ID --aoi LA_2024_VIENTIANE --max-tasks 1 --start
     python gee/02_export_windows.py --project ID --start             # all AOIs
+
+v2 (Phase 9b): export the locked TEST AOIs of configs/events_v2.csv into a separate Drive folder,
+with their own manifest (outputs/phase2_v2test_*), per-AOI UTC offset (PH/MY +8, MM +6.5) and
+at most --max-eval windows per AOI (default windows.max_per_aoi_test_v2):
+    python gee/02_export_windows.py --project ID --events configs/events_v2.csv --split test --tag _v2test --dry-run
+    python gee/02_export_windows.py --project ID --events configs/events_v2.csv --split test --tag _v2test --start
+The pool reuses the 121 v1 windows already exported (no re-export).
 """
 from __future__ import annotations
 
@@ -39,6 +46,20 @@ from src.utils import load_config  # noqa: E402
 _spec = importlib.util.spec_from_file_location("chk", ROOT / "gee" / "00_check_s1_availability.py")
 chk = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(chk)  # reuse s1_scenes() and rain_3day()
+
+
+def split_of(row) -> str:
+    """v2 catalog: split_v2 (pool/test); v1 catalog: proposed_split (train/val/test)."""
+    v = getattr(row, "split_v2", "")
+    return v if v else row.proposed_split
+
+
+def select_rows(ev: pd.DataFrame, split: str | None = None) -> pd.DataFrame:
+    """Rows to export: v1 = status ready with a label file; v2 = active rows of the chosen split_v2."""
+    ev = ev[ev.label_file != ""]
+    if "split_v2" in ev.columns and split:
+        return ev[(ev.status != "excluded") & (ev.split_v2 == split)]
+    return ev[ev.status == "ready"]
 
 
 def read_label(path: Path, flt: str) -> gpd.GeoDataFrame:
@@ -73,7 +94,7 @@ def local_day_filter(ee, days: list[date], tz: float):
 def post_collection(ee, cfg, region, row):
     """The pinned post-event scene (all GRD slices of that pass), +/- 30 min around its time."""
     t_utc = (datetime.strptime(row.post_scene_local, "%Y-%m-%d %H:%M")
-             - timedelta(hours=cfg["sentinel1"]["local_utc_offset_hours"]))
+             - timedelta(hours=chk.row_tz(row, cfg)))
     base = s1_base(ee, cfg, region, row.post_pass, int(float(row.post_orbit)))
     return base.filterDate((t_utc - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%S"),
                            (t_utc + timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%S"))
@@ -85,7 +106,7 @@ def build_stack(ee, cfg, region, row, pre_days: list[date]):
     storms only remove the affected pixels; pixels with no dry scene fall back to the median of
     all pre scenes. Band n_pre_dry records how many dry scenes each pixel used (QA/statistics)."""
     s1, anc, ex = cfg["sentinel1"], cfg["ancillary"], cfg["export"]
-    tz, k, nod, cl = s1["local_utc_offset_hours"], ex["db_scale_factor"], ex["nodata"], ex["clamp"]
+    tz, k, nod, cl = chk.row_tz(row, cfg), ex["db_scale_factor"], ex["nodata"], ex["clamp"]
     post_col = post_collection(ee, cfg, region, row)
     pre_col = s1_base(ee, cfg, region, row.post_pass, int(float(row.post_orbit))).filter(
         local_day_filter(ee, pre_days, tz)).select(["VV", "VH"])
@@ -122,7 +143,7 @@ def build_stack(ee, cfg, region, row, pre_days: list[date]):
     return img.select(ex["bands"]), post_col
 
 
-def plan_aoi(ee, cfg, row, labels_root: Path, wcfg: dict, pre_max_default: int):
+def plan_aoi(ee, cfg, row, labels_root: Path, wcfg: dict, pre_max_default: int, max_eval: int | None = None):
     s1 = cfg["sentinel1"]
     label = read_label(labels_root / row.label_file, row.label_filter)
     ext_gdf = gpd.read_file(labels_root / row.extent_file) if row.extent_file else None
@@ -137,9 +158,11 @@ def plan_aoi(ee, cfg, row, labels_root: Path, wcfg: dict, pre_max_default: int):
     if extent.is_empty:
         raise RuntimeError(f"{row.aoi_id}: empty extent (check label/extent files and S1 footprint)")
 
-    is_eval = row.proposed_split in ("val", "test")
+    split = split_of(row)
+    is_eval = split in ("val", "test")
+    n_eval = max_eval or wcfg["max_per_aoi_eval"]
     wins = make_windows(label, extent, wcfg["size_km"] * 1000, wcfg["min_flood_frac"],
-                        wcfg["max_per_aoi_eval"] if is_eval else wcfg["max_per_aoi"], wcfg["n_low_per_aoi"],
+                        n_eval if is_eval else wcfg["max_per_aoi"], wcfg["n_low_per_aoi"],
                         seed=wcfg["seed"], res=cfg["export"]["scale_m"],
                         mode="proportional" if is_eval else "top")
 
@@ -147,7 +170,7 @@ def plan_aoi(ee, cfg, row, labels_root: Path, wcfg: dict, pre_max_default: int):
     pre_max = int(float(row.pre_max_days)) if row.pre_max_days else pre_max_default
     w_lo, w_hi = pre_window(date.fromisoformat(row.post_date), onset, tuple(s1["pre_window_days"]), pre_max)
     ext_region = ee.Geometry(mapping(extent.envelope))
-    cand = [s for s in chk.s1_scenes(ee, cfg, ext_region, w_lo, w_hi)
+    cand = [s for s in chk.s1_scenes(ee, cfg, ext_region, w_lo, w_hi, chk.row_tz(row, cfg))
             if s["pass"] == row.post_pass and s["rel_orbit"] == int(float(row.post_orbit))]
     pre_days = sorted({s["local"].date() for s in cand})
     if not pre_days:
@@ -156,7 +179,7 @@ def plan_aoi(ee, cfg, row, labels_root: Path, wcfg: dict, pre_max_default: int):
     pre_flag = f"{len(pre_days)} pre ({sum(1 for d in pre_days if (rain.get(str(d)) or 0) <= s1['pre_max_rain_3day_mm'])} dry at AOI mean); pixel-wise dry mask"
 
     wins = wins.assign(aoi_id=row.aoi_id, event_id=row.event_id, storm_group=row.storm_group,
-                       split=row.proposed_split, label_quality=row.label_quality,
+                       split=split, label_quality=row.label_quality,
                        pre_window=f"{w_lo}..{w_hi}", pre_days=";".join(map(str, pre_days)), pre_flag=pre_flag,
                        post_scene_local=row.post_scene_local)
     return wins, extent, pre_days
@@ -169,6 +192,10 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="plan windows only, no export")
     ap.add_argument("--start", action="store_true", help="start the GEE export tasks")
     ap.add_argument("--max-tasks", type=int, default=None, help="start at most N tasks (testing)")
+    ap.add_argument("--events", default=None, help="catalog CSV (default: config paths.events_csv)")
+    ap.add_argument("--split", default=None, help="v2 catalog: export rows whose split_v2 is this (test/pool)")
+    ap.add_argument("--tag", default="", help="suffix for outputs/phase2<tag>_* and the Drive export folder")
+    ap.add_argument("--max-eval", type=int, default=None, help="windows per eval AOI (default: config)")
     args = ap.parse_args()
 
     import ee
@@ -176,18 +203,21 @@ def main() -> int:
     cfg = load_config()
     wcfg = cfg["windows"]
     labels_root = Path(cfg["project"]["drive_root"]) / "data" / "labels_vector"
-    ev = pd.read_csv(ROOT / cfg["paths"]["events_csv"], dtype=str).fillna("")
-    ev = ev[(ev.status == "ready") & (ev.label_file != "")]
+    ev = pd.read_csv(ROOT / (args.events or cfg["paths"]["events_csv"]), dtype=str).fillna("")
+    ev = select_rows(ev, args.split)
+    max_eval = args.max_eval or (wcfg.get("max_per_aoi_test_v2") if args.split == "test" else None)
+    export_folder = cfg["project"]["gee_export_folder"] + args.tag
     if args.aoi:
         ev = ev[ev.aoi_id.isin(args.aoi)]
 
     plans, extents, pre_by_aoi = [], [], {}
     for row in ev.itertuples(index=False):
-        wins, extent, pre_days = plan_aoi(ee, cfg, row, labels_root, wcfg, cfg["sentinel1"]["pre_max_days_before_onset"])
+        wins, extent, pre_days = plan_aoi(ee, cfg, row, labels_root, wcfg, cfg["sentinel1"]["pre_max_days_before_onset"],
+                                          max_eval)
         plans.append(wins.to_crs(4326))
         extents.append({"aoi_id": row.aoi_id, "geometry": extent})
         pre_by_aoi[row.aoi_id] = pre_days
-        print(f"{row.aoi_id:22s} split={row.proposed_split:5s} windows={len(wins):2d} "
+        print(f"{row.aoi_id:22s} split={split_of(row):5s} windows={len(wins):2d} "
               f"kinds={wins.kind.value_counts().to_dict()} flood% sel={wins.flood_frac.mean():.1%} "
               f"aoi={wins.aoi_mean_flood_frac.iloc[0] if len(wins) else 0:.1%} | {wins.pre_flag.iloc[0] if len(wins) else ''}")
 
@@ -206,12 +236,13 @@ def main() -> int:
 
     out = ROOT / cfg["paths"]["outputs"]
     out.mkdir(parents=True, exist_ok=True)
-    allw.to_file(out / "phase2_windows.geojson", driver="GeoJSON")
-    gpd.GeoDataFrame(extents, crs=4326).to_file(out / "phase2_aoi_extents.geojson", driver="GeoJSON")
+    T = args.tag
+    allw.to_file(out / f"phase2{T}_windows.geojson", driver="GeoJSON")
+    gpd.GeoDataFrame(extents, crs=4326).to_file(out / f"phase2{T}_aoi_extents.geojson", driver="GeoJSON")
 
     if args.dry_run or not args.start:
-        allw.drop(columns="geometry").to_csv(out / "phase2_manifest.csv", index=False)
-        print("Dry run: nothing exported. Saved outputs/phase2_windows.geojson, phase2_aoi_extents.geojson, phase2_manifest.csv")
+        allw.drop(columns="geometry").to_csv(out / f"phase2{T}_manifest.csv", index=False)
+        print(f"Dry run: nothing exported. Saved outputs/phase2{T}_windows.geojson, phase2{T}_aoi_extents.geojson, phase2{T}_manifest.csv")
         return 0
 
     ex = cfg["export"]
@@ -226,14 +257,15 @@ def main() -> int:
         region = ee.Geometry.Rectangle([w.xmin, w.ymin, w.xmax, w.ymax], proj, False)
         img, _ = build_stack(ee, cfg, region, row, pre_by_aoi[w.aoi_id])
         task = ee.batch.Export.image.toDrive(
-            image=img, description=w["name"][:100], folder=cfg["project"]["gee_export_folder"],
+            image=img, description=w["name"][:100], folder=export_folder,
             fileNamePrefix=w["name"], region=region, crs=proj,
             crsTransform=[ex["scale_m"], 0, w.xmin, 0, -ex["scale_m"], w.ymax], maxPixels=1e9)
         task.start()
         task_ids.append(task.id)
         print(f"started {w['name']} -> {task.id}")
     allw["task_id"] = task_ids
-    allw.drop(columns="geometry").to_csv(out / "phase2_manifest.csv", index=False)
+    allw.drop(columns="geometry").to_csv(out / f"phase2{T}_manifest.csv", index=False)
+    print(f"Drive folder: {export_folder}")
     print(f"Started {sum(bool(t) for t in task_ids)} tasks. Monitor: https://code.earthengine.google.com/tasks")
     return 0
 

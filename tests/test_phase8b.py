@@ -47,7 +47,26 @@ def test_build_blind_bundle_resume_and_summarize(tmp_path):
                         "under": "none", "invis_lc": "na", "s2": "cloud",
                         "verdict": ["good", "major", "good", "minor"], "note": ""})
     ans.to_csv(tmp_path / "answers.csv", index=False)
-    assert vc.main(["summarize", str(tmp_path / "answers.csv")], **kw) == 0
+    assert vc.main(["summarize", str(tmp_path / "answers.csv")], exclude_out=tmp_path / "excl.csv", **kw) == 0
+    ex = pd.read_csv(tmp_path / "excl.csv")
+    assert list(ex.name) == [key.set_index("window_id").loc["W002", "name"]] if key.set_index("window_id").loc["W002", "split"] != "test" else len(ex) == 0
     s = pd.read_csv(out / "summary_by_split.csv").set_index("split")
     assert s.n_windows.sum() == 4 and round((s["verdict=good"] * s.n_windows).sum()) == 2
     assert (out / "summary_by_window.csv").exists() and (out / "summary_by_aoi.csv").exists()
+
+
+def test_visual_check_tag_uses_P_ids(tmp_path):
+    t34 = _load("t34", ROOT / "tests" / "test_phase34.py")
+    stacks, out = tmp_path / "stacks", tmp_path / "vc"
+    stacks.mkdir()
+    t34._window(stacks, "J_w00", seed=3)
+    pd.DataFrame([{"name": "J_w00", "aoi_id": "MY_2019_JOHOR", "storm_group": "S", "split": "pool",
+                   "label_quality": "analyst_unosat", "kind": "flood"}]).to_csv(tmp_path / "m.csv", index=False)
+    vc = _load("v10b", ROOT / "scripts" / "10_visual_check.py")
+    kw = dict(stacks=stacks, out_dir=out, manifest=tmp_path / "m.csv", events=ROOT / "configs" / "events_v2.csv")
+    assert vc.main(["build", "--no-s2", "--tag", "_v2pool"], **kw) == 0
+    assert list(pd.read_csv(out / "review_key.csv").window_id) == ["P001"]
+    pd.DataFrame({"window_id": ["P001"], "align": "ok", "over": "major", "under": "none", "invis_lc": "na",
+                  "s2": "cloud", "verdict": "major", "note": ""}).to_csv(tmp_path / "a.csv", index=False)
+    assert vc.main(["summarize", str(tmp_path / "a.csv"), "--tag", "_v2pool"], exclude_out=tmp_path / "x.csv", **kw) == 0
+    assert list(pd.read_csv(tmp_path / "x.csv").name) == ["J_w00"]

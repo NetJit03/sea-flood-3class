@@ -124,3 +124,19 @@ evaluation:
   per_event: true
   strata: [urban, open]       # from WorldCover class 50 vs rest
   binary_view: "flood vs not-flood"   # 2x2 confusion matrix requested by the course
+
+# v2 (Phase 9c): grouped K-fold over the POOL, decided before any v2 training (DESIGN rows 41-44)
+cv:
+  k: 10                      # landscape groups with labels: 8 v1 + Johor + Sumatra
+  seed: 42
+train_v2:
+  loss: ce_lovasz            # CE (inverse-sqrt class weights) + Lovasz-softmax
+  ce_weight: 1.0
+  lovasz_weight: 1.0
+  epochs: 40
+  early_stopping_patience: 8 # counted after the curriculum warm-up
+  curriculum_warm_epochs: 8  # epochs 0-7: easier half of windows gets 80 % of the samples
+  curriculum_hard_share: 0.2
+  augment: {p_noise: 0.8, sigma_db: 0.5, looks: 5.0, p_gain: 0.5, gain_common_db: 1.0, gain_indep_db: 0.3}
+  norm_sample_patches: 300   # per fold: training patches sampled for mean/std
+  f_beta: 2.0                # decision threshold on p(flood) chosen to maximise pooled CV F2

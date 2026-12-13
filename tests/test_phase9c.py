@@ -1,0 +1,132 @@
+"""Phase 9c: Lovasz loss, gain augmentation, folds, curriculum, threshold, and a CV smoke run."""
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from src.train.cv import (N_BINS, assign_folds, cm_at_threshold, curriculum_weights, joint_hist,  # noqa: E402
+                          pick_threshold, predict_with_threshold)
+from src.utils import load_config  # noqa: E402
+
+
+def _load(name, folder="scripts"):
+    spec = importlib.util.spec_from_file_location(name, ROOT / folder / f"{name}.py")
+    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+    return m
+
+
+def test_assign_folds_one_group_per_fold_and_balanced():
+    g = pd.DataFrame({"cv_group": list("ABCDEFGHIJ"), "n_patches": [36, 30, 24, 20, 18, 12, 10, 10, 10, 10]})
+    f = assign_folds(g, 10)
+    assert sorted(f.values()) == list(range(10))
+    g2 = pd.DataFrame({"cv_group": list("ABCDE"), "n_patches": [10, 9, 5, 4, 1]})
+    f2 = assign_folds(g2, 2)
+    load = [sum(g2.n_patches[g2.cv_group == k].iloc[0] for k in f2 if f2[k] == i) for i in (0, 1)]
+    assert abs(load[0] - load[1]) <= 3
+    with pytest.raises(ValueError):
+        assign_folds(g2, 6)
+
+
+def test_curriculum_weights_mix_hard_examples():
+    diff = pd.Series({"w1": 0.1, "w2": 0.2, "w3": 0.8, "w4": 0.9})
+    win = np.array(["w1"] * 3 + ["w2"] * 1 + ["w3"] * 2 + ["w4"] * 2)
+    w = curriculum_weights(win, diff, epoch=0, n_warm=8, hard_share=0.2)
+    easy = np.isin(win, ["w1", "w2"])
+    assert abs(w[easy].sum() - 0.8) < 1e-9 and abs(w[~easy].sum() - 0.2) < 1e-9
+    assert (curriculum_weights(win, diff, epoch=8, n_warm=8) == 1).all()
+
+
+def test_joint_hist_rebuilds_confusion_at_any_threshold():
+    rng = np.random.default_rng(0)
+    p = rng.dirichlet([1, 1, 1], size=(2, 32, 32)).transpose(0, 3, 1, 2)
+    y = rng.integers(0, 3, (2, 32, 32)).astype(np.uint8); y[0, :2] = 255
+    h = joint_hist(p, y)
+    assert h.sum() == (y != 255).sum()
+    for t in (0.1, 0.35, 0.5, 0.9):
+        pred = predict_with_threshold(p, t)
+        m = y != 255
+        cm = np.bincount(y[m].astype(int) * 3 + pred[m], minlength=9).reshape(3, 3)
+        assert (cm == cm_at_threshold(h, t)).all()
+
+
+def test_f2_threshold_prefers_recall():
+    h = np.zeros((3, N_BINS, 2), np.int64)
+    h[2, 6:, 0] = 100                 # flood pixels mostly at p >= 0.30
+    h[2, 3:6, 0] = 30
+    h[0, :8, 0] = 400                 # non-flood mostly below 0.40
+    h[0, 8:, 0] = 5
+    t = pick_threshold(h, beta=2.0)
+    assert t <= 0.3
+
+
+def test_lovasz_and_gain():
+    torch = pytest.importorskip("torch")
+    from src.data.features import s1_gain
+    from src.train.losses import CELovaszLoss, lovasz_softmax
+    y = torch.tensor([[[0, 2], [255, 1]]])
+    good = torch.full((1, 3, 2, 2), -10.0)
+    good[0, 0, 0, 0] = good[0, 2, 0, 1] = good[0, 1, 1, 1] = 10
+    bad = -good
+    assert lovasz_softmax(good, y).item() < 0.01 < lovasz_softmax(bad, y).item()
+    assert CELovaszLoss(torch.ones(3))(good, y).item() < 0.05
+    d = {k: np.zeros((4, 4), np.float32) for k in ("post_VV", "post_VH", "pre_VV", "pre_VH", "diff_VV", "diff_VH")}
+    g = s1_gain(d, np.random.default_rng(1))
+    assert np.allclose(g["diff_VV"], g["post_VV"] - g["pre_VV"]) and np.ptp(g["post_VV"]) == 0
+
+
+def test_cv_smoke_folds_train_summary_final(tmp_path, monkeypatch):
+    pytest.importorskip("torch"); pytest.importorskip("segmentation_models_pytorch")
+    gpd = pytest.importorskip("geopandas")
+    from shapely.geometry import box
+    t34 = _load("test_phase34", "tests")
+    drive, outputs, stacks = tmp_path / "drive", tmp_path / "out", tmp_path / "stacks"
+    for d in (outputs, stacks):
+        d.mkdir(parents=True)
+    names = {"v1": [("A0", "train"), ("A1", "val"), ("A2", "test")], "pool": [("A3", "pool")]}
+    for tag, rows in (("", names["v1"]), ("_v2pool", names["pool"])):
+        man = []
+        for i, (a, split) in enumerate(rows):
+            nm = f"{a}_w00"; t34._window(stacks, nm, seed=int(a[1:]))
+            man.append({"name": nm, "aoi_id": a, "storm_group": f"S{a}", "split": split,
+                        "label_quality": "analyst_unosat", "kind": "flood"})
+        pd.DataFrame(man).to_csv(outputs / f"phase2{tag}_manifest.csv", index=False)
+        root = drive / "data" / ("patches" + tag)
+        assert _load("04_make_patches").main(stacks=stacks, patches_root=root, out=outputs,
+                                             fig_dir=tmp_path / "f", tag=tag) == 0
+    # window centres far apart -> 4 groups
+    lon = {"A0": 100.0, "A1": 101.0, "A2": 102.0, "A3": 103.0}
+    w = gpd.GeoDataFrame({"aoi_id": list(lon), "name": [f"{a}_w00" for a in lon]},
+                         geometry=[box(x, 10, x + 0.1, 10.1) for x in lon.values()], crs=4326)
+    w.iloc[:3].to_file(outputs / "phase2_windows.geojson", driver="GeoJSON")
+    w.iloc[3:].to_file(outputs / "phase2_v2pool_windows.geojson", driver="GeoJSON")
+    ev = pd.DataFrame({"aoi_id": list(lon), "status": "ready", "split_v2": "pool",
+                       "approx_lon": list(lon.values()), "approx_lat": 10.05})
+    cv = _load("12_cv_v2")
+    monkeypatch.setattr(cv, "load_events_v2", lambda p: ev)
+    assert cv.main(["folds", "--k", "2"], drive=drive, outputs=outputs) == 0
+    f = pd.read_csv(outputs / "cv_v2_folds.csv")
+    assert set(f.fold) == {0, 1} and f.cv_group.nunique() == 4
+    pd.DataFrame({"name": ["A2_w00"]}).to_csv(outputs / "visual_check_exclude.csv", index=False)
+    common = ["--set", "C", "--epochs", "2", "--max-steps", "1", "--no-pretrained"]
+    assert cv.main(["train", *common], drive=drive, outputs=outputs) == 0
+    rd = drive / "outputs" / "runs_v2"
+    meta = json.loads((rd / "cv_C_s42_f0" / "meta.json").read_text())
+    assert "A2" not in meta["train_aois"] + meta["val_aois"]          # excluded window gone
+    assert (rd / "cv_C_s42_f0" / "oof_hist.npz").exists() and (rd / "cv_C_s42_f0" / "norm_stats.json").exists()
+    assert cv.main(["summary"], drive=drive, outputs=outputs) == 0
+    s = pd.read_csv(outputs / "cv_v2_summary.csv")
+    assert set(s.rule) == {"0.50", "cv_f2"} and (outputs / "cv_v2_per_aoi.csv").exists()
+    assert cv.main(["final", *common[:2], "--max-steps", "1", "--no-pretrained"], drive=drive, outputs=outputs) == 0
+    lock = json.loads((rd / "final_C_s42" / "LOCK.json").read_text())
+    assert 0 < lock["threshold_flood"] < 1 and lock["n_folds"] == 2
+
+
+def test_config_v2_block():
+    cfg = load_config()
+    assert cfg["cv"]["k"] == 10 and cfg["train_v2"]["loss"] == "ce_lovasz" and cfg["train_v2"]["f_beta"] == 2.0

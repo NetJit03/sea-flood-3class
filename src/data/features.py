@@ -63,6 +63,18 @@ def s1_noise(d: dict, rng: np.random.Generator, sigma_db: float = 0.5, looks: fl
     return d
 
 
+def s1_gain(d: dict, rng: np.random.Generator, sigma_common_db: float = 1.0, sigma_indep_db: float = 0.3) -> dict:
+    """Whole-patch radiometric offset: one common dB shift for all S1 bands plus a small independent
+    shift per band (post/pre can come from different Sentinel-1 units: test has S1C/S1D, pool S1A/S1B)."""
+    d = dict(d)
+    common = rng.normal(0, sigma_common_db)
+    for n in S1:
+        d[n] = d[n] + np.float32(common + rng.normal(0, sigma_indep_db))
+    d["diff_VV"] = d["post_VV"] - d["pre_VV"]
+    d["diff_VH"] = d["post_VH"] - d["pre_VH"]
+    return d
+
+
 def running_stats(samples: dict[str, list[np.ndarray]]) -> dict:
     """Mean/std per channel from lists of 1-D valid-pixel samples."""
     out = {}

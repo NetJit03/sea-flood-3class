@@ -248,14 +248,14 @@ show();
 
 
 # ------------------------------------------------------------------ commands
-def build(args, cfg, stacks: Path, out_dir: Path, manifest: Path, events: Path, use_s2: bool) -> int:
+def build(args, cfg, stacks: Path, out_dir: Path, manifest: Path, events: Path, use_s2: bool, prefix: str = "W") -> int:
     import rasterio
     man = pd.read_csv(manifest, dtype=str).fillna("")
     ev = pd.read_csv(events, dtype=str).fillna("").set_index("aoi_id")
     rng = np.random.default_rng(20261211)
     order = rng.permutation(len(man))
     key = man.iloc[order][["name", "aoi_id", "split", "label_quality"]].reset_index(drop=True)
-    key.insert(0, "window_id", [f"W{i + 1:03d}" for i in range(len(key))])
+    key.insert(0, "window_id", [f"{prefix}{i + 1:03d}" for i in range(len(key))])
     review_dir = out_dir / "review"; (review_dir / "img").mkdir(parents=True, exist_ok=True)
     key.to_csv(out_dir / "review_key.csv", index=False)
     stats_path = out_dir / "window_stats.csv"
@@ -314,7 +314,7 @@ def build(args, cfg, stacks: Path, out_dir: Path, manifest: Path, events: Path, 
     return 0
 
 
-def summarize(answers_csv: Path, out_dir: Path) -> int:
+def summarize(answers_csv: Path, out_dir: Path, exclude_out: Path | None = None) -> int:
     a = pd.read_csv(answers_csv, dtype=str).fillna("")
     key = pd.read_csv(out_dir / "review_key.csv", dtype=str)
     st = pd.read_csv(out_dir / "window_stats.csv")
@@ -339,8 +339,11 @@ def summarize(answers_csv: Path, out_dir: Path) -> int:
             "s2=water", "s2=dry", "s2=cloud"]
     print(tabs["split"][[c for c in show if c in tabs["split"]]].round(2).to_string(index=False))
     print(f"\nanswered {int(df.answered.sum())}/{len(df)} windows")
-    excl = df[df.answered & df.split.isin(["train", "val"]) & (df.verdict == "major")]
-    print("\nTRAIN/VAL windows rated 'major' (pre-specified exclusion candidates for v2):")
+    excl = df[df.answered & df.split.isin(["train", "val", "pool"]) & (df.verdict == "major")]
+    if exclude_out is not None:                    # read by scripts/12_cv_v2.py (DESIGN rows 26, 41)
+        excl[["window_id", "name", "aoi_id", "split", "over", "under", "note"]].to_csv(exclude_out, index=False)
+        print(f"\nSaved exclusion list ({len(excl)} windows) -> {exclude_out}")
+    print("\nTRAIN/VAL/POOL windows rated 'major' (wrong part >= ~1 % of the window; excluded from v2 CV):")
     print(excl[["window_id", "name", "split", "over", "under", "align", "note"]].to_string(index=False) if len(excl) else "  none")
     print(f"\nSaved {out_dir}/summary_by_window.csv, summary_by_split.csv, summary_by_aoi.csv")
     return 0
@@ -425,14 +428,14 @@ def build_vh(cfg, stacks: Path, out_dir: Path) -> int:
         pd.DataFrame(rows).to_csv(stats_path, index=False)
         print(f"{k.window_id}_vh done ({len(rows)}/{len(key)})")
     with zipfile.ZipFile(out_dir / "vh_bundle.zip", "w", zipfile.ZIP_DEFLATED) as z:
-        for f in sorted(img_dir.glob("W*_vh.jpg")):
+        for f in sorted(img_dir.glob("*_vh.jpg")):
             z.write(f, f"img/{f.name}")
         z.write(stats_path, "vh_stats.csv")
     print(f"\n{len(rows)}/{len(key)} VH images. Download {out_dir / 'vh_bundle.zip'}")
     return 0
 
 
-def main(argv=None, stacks=None, out_dir=None, manifest=None, events=None) -> int:
+def main(argv=None, stacks=None, out_dir=None, manifest=None, events=None, exclude_out=None) -> int:
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     b = sub.add_parser("build")
@@ -442,19 +445,23 @@ def main(argv=None, stacks=None, out_dir=None, manifest=None, events=None) -> in
     sub.add_parser("vh", help="VH supplement images for every window (no Earth Engine)")
     s = sub.add_parser("summarize")
     s.add_argument("answers", type=Path)
+    for sp in (b, sub.choices["vh"], s):
+        sp.add_argument("--tag", default="", help="window set: '' = v1 windows, _v2pool = new pool windows (ids P###)")
     args = ap.parse_args(argv)
     cfg = load_config()
     drive = Path(cfg["project"]["drive_root"])
-    out_dir = out_dir or drive / "outputs" / "visual_check"
+    tag = args.tag
+    out_dir = out_dir or drive / "outputs" / f"visual_check{tag}"
     out_dir.mkdir(parents=True, exist_ok=True)
     if args.cmd == "summarize":
-        return summarize(args.answers, out_dir)
-    stacks = stacks or drive.parent / cfg["project"]["gee_export_folder"]
+        excl_name = f"visual_check{tag}_exclude.csv"
+        return summarize(args.answers, out_dir, exclude_out or ROOT / cfg["paths"]["outputs"] / excl_name)
+    stacks = stacks or drive.parent / (cfg["project"]["gee_export_folder"] + tag)
     if args.cmd == "vh":
         return build_vh(cfg, stacks, out_dir)
-    manifest = manifest or ROOT / cfg["paths"]["outputs"] / "phase2_manifest.csv"
-    events = events or ROOT / cfg["paths"]["events_csv"]
-    return build(args, cfg, stacks, out_dir, manifest, events, use_s2=not args.no_s2)
+    manifest = manifest or ROOT / cfg["paths"]["outputs"] / f"phase2{tag}_manifest.csv"
+    events = events or (ROOT / "configs" / "events_v2.csv" if tag else ROOT / cfg["paths"]["events_csv"])
+    return build(args, cfg, stacks, out_dir, manifest, events, use_s2=not args.no_s2, prefix="P" if tag else "W")
 
 
 if __name__ == "__main__":

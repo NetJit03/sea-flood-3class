@@ -37,3 +37,49 @@ class CEDiceLoss(torch.nn.Module):
     def forward(self, logits, target):
         ce = F.cross_entropy(logits, target, weight=self.w, ignore_index=IGNORE)
         return self.cw * ce + self.dw * soft_dice_loss(logits, target)
+
+
+# ---------------------------------------------------------------- Lovasz-softmax (Berman et al., CVPR 2018)
+def _lovasz_grad(gt_sorted: torch.Tensor) -> torch.Tensor:
+    p = len(gt_sorted)
+    gts = gt_sorted.sum()
+    inter = gts - gt_sorted.float().cumsum(0)
+    union = gts + (1 - gt_sorted).float().cumsum(0)
+    jac = 1.0 - inter / union
+    if p > 1:
+        jac[1:p] = jac[1:p] - jac[0:-1]
+    return jac
+
+
+def lovasz_softmax(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """Convex surrogate of per-class IoU, averaged over classes present in the batch; ignores 255."""
+    prob = logits.softmax(1)
+    c = prob.shape[1]
+    prob = prob.permute(0, 2, 3, 1).reshape(-1, c)
+    t = target.reshape(-1)
+    keep = t != IGNORE
+    prob, t = prob[keep], t[keep]
+    if t.numel() == 0:
+        return logits.sum() * 0.0
+    losses = []
+    for k in range(c):
+        fg = (t == k).float()
+        if fg.sum() == 0:
+            continue
+        err = (fg - prob[:, k]).abs()
+        err_sorted, perm = torch.sort(err, descending=True)
+        losses.append(torch.dot(err_sorted, _lovasz_grad(fg[perm])))
+    return torch.stack(losses).mean() if losses else logits.sum() * 0.0
+
+
+class CELovaszLoss(torch.nn.Module):
+    """Weighted CE + Lovasz-softmax (Helleis et al. 2022, IEEE JSTARS: CE+Lovasz raised IoU over CE)."""
+
+    def __init__(self, class_weights: torch.Tensor, ce_weight: float = 1.0, lovasz_weight: float = 1.0):
+        super().__init__()
+        self.register_buffer("w", class_weights)
+        self.cw, self.lw = ce_weight, lovasz_weight
+
+    def forward(self, logits, target):
+        ce = F.cross_entropy(logits, target, weight=self.w, ignore_index=IGNORE)
+        return self.cw * ce + self.lw * lovasz_softmax(logits, target)

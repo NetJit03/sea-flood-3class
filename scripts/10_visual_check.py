@@ -359,11 +359,13 @@ def summarize(answers_csv: Path, out_dir: Path, exclude_out: Path | None = None)
             "s2=water", "s2=dry", "s2=cloud"]
     print(tabs["split"][[c for c in show if c in tabs["split"]]].round(2).to_string(index=False))
     print(f"\nanswered {int(df.answered.sum())}/{len(df)} windows")
-    excl = df[df.answered & df.split.isin(["train", "val", "pool"]) & (df.verdict == "major")]
+    # v2: every v1 window (old train, val AND test) is in the CV pool, so all of them can be excluded;
+    # the v2 TEST is never reviewed here and its labels are never changed (DESIGN rows 26, 41)
+    excl = df[df.answered & (df.verdict == "major")]
     if exclude_out is not None:                    # read by scripts/12_cv_v2.py (DESIGN rows 26, 41)
         excl[["window_id", "name", "aoi_id", "split", "over", "under", "note"]].to_csv(exclude_out, index=False)
         print(f"\nSaved exclusion list ({len(excl)} windows) -> {exclude_out}")
-    print("\nTRAIN/VAL/POOL windows rated 'major' (wrong part >= ~1 % of the window; excluded from v2 CV):")
+    print("\nPOOL windows rated 'major' (wrong part >= ~1 % of the window; excluded from v2 CV):")
     print(excl[["window_id", "name", "split", "over", "under", "align", "note"]].to_string(index=False) if len(excl) else "  none")
     print(f"\nSaved {out_dir}/summary_by_window.csv, summary_by_split.csv, summary_by_aoi.csv")
     return 0
@@ -479,6 +481,8 @@ def main(argv=None, stacks=None, out_dir=None, manifest=None, events=None, exclu
     out_dir = out_dir or drive / "outputs" / f"visual_check{tag}"
     out_dir.mkdir(parents=True, exist_ok=True)
     if args.cmd == "summarize":
+        if tag == "_v2test":
+            raise SystemExit("the v2 test is never reviewed or excluded (DESIGN row 36)")
         excl_name = f"visual_check{tag}_exclude.csv"
         return summarize(args.answers, out_dir, exclude_out or ROOT / cfg["paths"]["outputs"] / excl_name)
     stacks = stacks or drive.parent / (cfg["project"]["gee_export_folder"] + tag)

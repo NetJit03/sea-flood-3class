@@ -53,7 +53,7 @@ def test_build_blind_bundle_resume_and_summarize(tmp_path):
     ans.to_csv(tmp_path / "answers.csv", index=False)
     assert vc.main(["summarize", str(tmp_path / "answers.csv")], exclude_out=tmp_path / "excl.csv", **kw) == 0
     ex = pd.read_csv(tmp_path / "excl.csv")
-    assert list(ex.name) == [key.set_index("window_id").loc["W002", "name"]] if key.set_index("window_id").loc["W002", "split"] != "test" else len(ex) == 0
+    assert list(ex.name) == [key.set_index("window_id").loc["W002", "name"]]     # old v1 test windows count too
     s = pd.read_csv(out / "summary_by_split.csv").set_index("split")
     assert s.n_windows.sum() == 4 and round((s["verdict=good"] * s.n_windows).sum()) == 2
     assert (out / "summary_by_window.csv").exists() and (out / "summary_by_aoi.csv").exists()

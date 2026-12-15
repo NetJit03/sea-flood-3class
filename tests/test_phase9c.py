@@ -119,6 +119,8 @@ def test_cv_smoke_folds_train_summary_final(tmp_path, monkeypatch):
     meta = json.loads((rd / "cv_C_s42_f0" / "meta.json").read_text())
     assert "A2" not in meta["train_aois"] + meta["val_aois"]          # excluded window gone
     assert (rd / "cv_C_s42_f0" / "oof_hist.npz").exists() and (rd / "cv_C_s42_f0" / "norm_stats.json").exists()
+    hist = pd.read_csv(rd / "cv_C_s42_f0" / "history.csv")
+    assert {"train_loss", "val_loss", "val_f2", "val_recall_flood_t050", "val_iou_permanent_t050"} <= set(hist.columns)
     assert cv.main(["summary"], drive=drive, outputs=outputs) == 0
     s = pd.read_csv(outputs / "cv_v2_summary.csv")
     assert set(s.rule) == {"0.50", "cv_f2"} and (outputs / "cv_v2_per_aoi.csv").exists()

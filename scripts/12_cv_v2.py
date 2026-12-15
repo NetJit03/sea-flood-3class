@@ -107,18 +107,24 @@ def build_model(cfg: dict, in_ch: int, pretrained: bool = True):
 
 
 @torch.no_grad()
-def predict_hists(model, loader, aoi_of, device) -> tuple[np.ndarray, dict]:
-    """Joint histograms over the loader: overall and per AOI (aoi_of: AOI id per dataset item, in order)."""
+def predict_hists(model, loader, aoi_of, device, loss_fn=None):
+    """Joint histograms over the loader: overall and per AOI (aoi_of: AOI id per dataset item, in order).
+    With loss_fn also returns the mean validation loss (same loss as training) for the loss curves."""
     model.eval()
-    tot, per, k = np.zeros((3, 20, 2), np.int64), {}, 0
+    tot, per, k, losses = np.zeros((3, 20, 2), np.int64), {}, 0, []
     for x, y in loader:
         with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
-            p = model(x.to(device, non_blocking=True)).float().softmax(1).cpu().numpy()
+            logits = model(x.to(device, non_blocking=True)).float()
+        if loss_fn is not None:
+            losses.append(loss_fn(logits, y.to(device)).item())
+        p = logits.softmax(1).cpu().numpy()
         y = y.numpy()
         for j in range(len(y)):
             h = joint_hist(p[j:j + 1], y[j:j + 1])
             tot += h
             a = aoi_of[k]; per[a] = per.get(a, 0) + h; k += 1
+    if loss_fn is not None:
+        return tot, per, float(np.mean(losses)) if losses else float("nan")
     return tot, per
 
 
@@ -200,11 +206,15 @@ def run_training(cfg, store: PatchStore, tr_idx, va_idx, input_set: str, seed: i
         sched.step()
         row = {"epoch": ep, "train_loss": float(np.mean(tl)), "curriculum": ep < n_warm, "lr": sched.get_last_lr()[0]}
         if has_val:
-            h, per = predict_hists(model, dl_va, aoi_va, device)
+            h, per, vloss = predict_hists(model, dl_va, aoi_va, device, loss_fn)
             tt = threshold_table(h, beta)
             bi = tt[fb].idxmax()
-            row.update({"val_" + fb: float(tt.loc[bi, fb]), "val_thr": float(tt.loc[bi, "threshold"]),
-                        "val_iou_flood_t050": float(flood_scores(cm_at_threshold(h, 0.5))["iou"])})
+            f05 = flood_scores(cm_at_threshold(h, 0.5))
+            m05 = metrics_from_cm(cm_at_threshold(h, 0.5))
+            row.update({"val_loss": vloss, "val_" + fb: float(tt.loc[bi, fb]), "val_thr": float(tt.loc[bi, "threshold"]),
+                        "val_iou_flood_t050": float(f05["iou"]), "val_recall_flood_t050": float(f05["recall"]),
+                        "val_precision_flood_t050": float(f05["precision"]),
+                        "val_iou_permanent_t050": float(m05["iou_permanent"]), "val_miou_t050": float(m05["miou"])})
             score = row["val_" + fb]
             if score > best:
                 best, best_ep = score, ep
@@ -218,8 +228,9 @@ def run_training(cfg, store: PatchStore, tr_idx, va_idx, input_set: str, seed: i
         torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(), "epoch": ep,
                     "best": best, "best_ep": best_ep, "hist": hist}, cdir / "last.pt")
         pd.DataFrame(hist).to_csv(rdir / "history.csv", index=False)
-        print(f"  ep {ep:02d} loss {row['train_loss']:.4f}" + (f" val F2 {row['val_' + fb]:.3f} @ {row['val_thr']:.2f} "
-              f"IoU@0.5 {row['val_iou_flood_t050']:.3f}" if has_val else "") + f" ({row['sec']:.0f}s)"
+        print(f"  ep {ep:02d} loss {row['train_loss']:.4f}" + (f" val_loss {row['val_loss']:.4f} | flood F2 {row['val_' + fb]:.3f} @ t={row['val_thr']:.2f}"
+              f" | @0.5 IoU {row['val_iou_flood_t050']:.3f} R {row['val_recall_flood_t050']:.3f} P {row['val_precision_flood_t050']:.3f}"
+              f" | perm IoU {row['val_iou_permanent_t050']:.3f}" if has_val else "") + f" ({row['sec']:.0f}s)"
               + (" *" if has_val and best_ep == ep else "") + (" [curriculum]" if ep < n_warm else ""))
         if early_stop and has_val and ep >= n_warm and ep - max(best_ep, n_warm - 1) >= tv["early_stopping_patience"]:
             print("  early stop"); break

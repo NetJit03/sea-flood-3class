@@ -28,7 +28,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 from src.data.dataset import PatchDataset, PatchStore  # noqa: E402
 from src.eval.metrics import metrics_from_cm  # noqa: E402
-from src.train.cv import cm_at_threshold, flood_scores, joint_hist  # noqa: E402
+from src.train.cv import N_BINS, cm_at_threshold, flood_scores, joint_hist  # noqa: E402
 from src.utils import load_config  # noqa: E402
 
 
@@ -70,7 +70,7 @@ def check_opened(path: Path, input_set: str, locks: list[dict]) -> None:
 def evaluate(model, store: PatchStore, ds, urban_class: int, wc_band: int, device, batch: int = 16) -> dict:
     """Joint histograms: overall, per AOI, per label provider, urban/open."""
     model.eval()
-    H = {"all": np.zeros((3, 20, 2), np.int64)}
+    H = {"all": np.zeros((3, N_BINS, 2), np.int64)}
     dl = torch.utils.data.DataLoader(ds, batch_size=batch, shuffle=False, num_workers=2)
     k = 0
     for x, y in dl:

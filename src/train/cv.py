@@ -9,7 +9,7 @@ import pandas as pd
 
 from src.data.features import decode
 
-N_BINS = 20   # flood-probability histogram bins (width 0.05)
+N_BINS = 100  # flood-probability histogram bins (width 0.01; was 0.05, DESIGN row 44 amendment)
 
 
 def assign_folds(groups: pd.DataFrame, k: int, size_col: str = "n_patches", seed: int = 42) -> dict[str, int]:

@@ -33,7 +33,7 @@ sys.path.insert(0, str(ROOT))
 from src.data.dataset import PatchDataset, PatchStore  # noqa: E402
 from src.data.features import CHANNELS, decode, running_stats  # noqa: E402
 from src.eval.metrics import metrics_from_cm  # noqa: E402
-from src.train.cv import (assign_folds, cm_at_threshold, curriculum_weights, flood_scores,  # noqa: E402
+from src.train.cv import (N_BINS, assign_folds, cm_at_threshold, curriculum_weights, flood_scores,  # noqa: E402
                           joint_hist, pick_threshold, threshold_table, window_difficulty)
 from src.train.losses import CELovaszLoss, class_weights_inv_sqrt  # noqa: E402
 from src.utils import load_config, load_events_v2, set_seed, site_clusters  # noqa: E402
@@ -111,7 +111,7 @@ def predict_hists(model, loader, aoi_of, device, loss_fn=None):
     """Joint histograms over the loader: overall and per AOI (aoi_of: AOI id per dataset item, in order).
     With loss_fn also returns the mean validation loss (same loss as training) for the loss curves."""
     model.eval()
-    tot, per, k, losses = np.zeros((3, 20, 2), np.int64), {}, 0, []
+    tot, per, k, losses = np.zeros((3, N_BINS, 2), np.int64), {}, 0, []
     for x, y in loader:
         with torch.autocast(device_type=device.type, dtype=torch.float16, enabled=device.type == "cuda"):
             logits = model(x.to(device, non_blocking=True)).float()
@@ -249,14 +249,19 @@ def summarize(runs_root: Path, out: Path, beta: float, sets="ABCDE") -> pd.DataF
         done = [d for d in fold_dirs if (d / "result.json").exists() and (d / "oof_hist.npz").exists()]
         if not done:
             continue
-        h, per = np.zeros((3, 20, 2), np.int64), {}
+        h, per = np.zeros((3, N_BINS, 2), np.int64), {}
         for d in done:
             z = np.load(d / "oof_hist.npz")
+            if z["all"].shape != h.shape:
+                raise SystemExit(f"{d.name}/oof_hist.npz has {z['all'].shape[1]} bins, expected {N_BINS}: it was trained "
+                                 f"before the 0.01 threshold grid (DESIGN row 44); delete {d} and its checkpoint folder, then retrain that fold")
             h += z["all"]
             for k in z.files:
                 if k.startswith("aoi__"):
                     per[k[5:]] = per.get(k[5:], 0) + z[k]
         thr = pick_threshold(h, beta)
+        if thr <= 1 / N_BINS:
+            print(f"WARNING set {s}: best threshold {thr} is the lowest grid edge; the F2 optimum may lie below it")
         tt = threshold_table(h, beta); tt.insert(0, "set", s)
         tt.to_csv(out / f"cv_v2_threshold_table_{s}.csv", index=False)
         for name, t in (("0.50", 0.5), ("cv_" + fb, thr)):

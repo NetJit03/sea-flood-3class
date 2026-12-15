@@ -151,6 +151,18 @@ def test_cv_smoke_folds_train_summary_final(tmp_path, monkeypatch):
     d = json.loads(lk.read_text()); d["epochs"] += 1; lk.write_text(json.dumps(d))
     with pytest.raises(SystemExit):                                        # changed lock: refused
         t13.main(["--set", "C"], drive=drive, outputs=outputs)
+    # baselines under the same protocol (CPU)
+    b14 = _load("14_baselines_v2")
+    assert b14.main(["cv", "--per-patch", "20"], drive=drive, outputs=outputs) == 0
+    bcv = pd.read_csv(outputs / "baselines_v2_cv.csv")
+    assert set(bcv[bcv.key == "all"].method) == {"otsu_global", "otsu_local", "change", "rf"}
+    assert b14.main(["test", "--per-patch", "20"], drive=drive, outputs=outputs) == 0
+    assert (outputs / "baselines_v2_params.json").exists() and (outputs / "baselines_v2_test.csv").exists()
+    assert b14.main(["test", "--per-patch", "20"], drive=drive, outputs=outputs) == 0      # same fit: allowed
+    lp = outputs / "baselines_v2_params.json"
+    d = json.loads(lp.read_text()); d["change_t_diff_db"] = 99; lp.write_text(json.dumps(d))
+    with pytest.raises(SystemExit):
+        b14.main(["test", "--per-patch", "20"], drive=drive, outputs=outputs)
 
 
 def test_config_v2_block():

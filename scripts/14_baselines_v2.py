@@ -1,0 +1,208 @@
+"""Phase 9e: baselines under the v2 protocol (CPU only; DESIGN row 49).
+
+Same pool, same excluded windows, same 10 folds as the U-Net CV, so the out-of-fold numbers compare
+one to one. Parameters are fitted on the training folds only; for the test they are fitted once on
+the whole pool and written to outputs/baselines_v2_params.json BEFORE the test is read.
+
+  otsu_global : water = post VV < Otsu threshold of pooled training pixels
+  otsu_local  : water = post VV < Otsu threshold of each window (unsupervised, no fitting)
+  change      : flood = (post - pre VV < t_diff) & (post VV < t_water), grid search for flood IoU
+  rf          : per-pixel Random Forest on input set E, class-balanced training sample
+  Rule methods: permanent = JRC occurrence >= 80, flood = water & not permanent.
+
+  python scripts/14_baselines_v2.py cv                  # out-of-fold metrics -> outputs/baselines_v2_cv.csv
+  python scripts/14_baselines_v2.py test                # fit on whole pool, lock, evaluate the v2 test once
+  python scripts/14_baselines_v2.py cv --methods otsu_global otsu_local change   # skip the slow RF
+"""
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+from src.data.dataset import PatchStore  # noqa: E402
+from src.data.features import build_inputs, decode  # noqa: E402
+from src.eval.metrics import confusion, metrics_from_cm  # noqa: E402
+from src.train.cv import flood_scores  # noqa: E402
+from src.utils import load_config  # noqa: E402
+
+ALL = ["otsu_global", "otsu_local", "change", "rf"]
+
+
+def _mod(name):
+    spec = importlib.util.spec_from_file_location(name, ROOT / "scripts" / f"{name}.py")
+    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+    return m
+
+
+def sample_pixels(store, idx, bands, ex, chE, per_patch: int, rng) -> tuple[np.ndarray, np.ndarray]:
+    feats, labs = [], []
+    for i in idx:
+        F = np.moveaxis(build_inputs(store.X[i:i + 1], bands, ex, chE), 1, -1).reshape(-1, len(chE))
+        y = store.Y[i].reshape(-1)
+        for k in (0, 1, 2):
+            ii = np.flatnonzero(y == k)
+            if ii.size:
+                take = rng.choice(ii, size=min(per_patch, ii.size), replace=False)
+                feats.append(F[take]); labs.append(y[take])
+    return np.concatenate(feats), np.concatenate(labs)
+
+
+def fit(store, idx, cfg, methods, per_patch: int, seed: int) -> dict:
+    b05 = _mod("05_baselines")
+    ex, bands, chE = cfg["export"], cfg["export"]["bands"], cfg["input_sets"]["E"]
+    thr_jrc = cfg["label"]["permanent_water"]["threshold_pct"]
+    F, y = sample_pixels(store, idx, bands, ex, chE, per_patch, np.random.default_rng(seed))
+    ci = {c: i for i, c in enumerate(chE)}
+    P = {"jrc_threshold": thr_jrc, "n_train_pixels": int(len(y))}
+    if "otsu_global" in methods:
+        P["otsu_global_vv_db"] = b05.otsu(F[:, ci["post_VV"]])
+    if "change" in methods:
+        best = (-1.0, None)
+        for td in (1, 0, -0.5, -1, -1.5, -2, -3, -4, -5, -6, -8):
+            for tw in (-10, -11, -12, -13, -14, -15, -16, -18, -20):
+                water = (F[:, ci["diff_VV"]] < td) & (F[:, ci["post_VV"]] < tw)
+                iou = metrics_from_cm(confusion(y, b05.rule_predict(water, F[:, ci["jrc_occurrence"]], thr_jrc)))["iou_flood"]
+                if np.nan_to_num(iou) > best[0]:
+                    best = (float(iou), (td, tw))
+        P["change_t_diff_db"], P["change_t_water_db"] = best[1]
+        P["change_fit_iou_flood"] = best[0]
+    if "rf" in methods:
+        from sklearn.ensemble import RandomForestClassifier
+        rf = RandomForestClassifier(n_estimators=100, max_depth=16, min_samples_leaf=5, n_jobs=-1, random_state=seed)
+        rf.fit(np.nan_to_num(F), y)
+        P["_rf"] = rf
+        P["rf_importance"] = dict(zip(chE, map(float, rf.feature_importances_)))
+    return P
+
+
+def predict(store, i, cfg, P, method) -> np.ndarray:
+    b05 = _mod("05_baselines") if not hasattr(predict, "b05") else predict.b05
+    predict.b05 = b05
+    ex, bands = cfg["export"], cfg["export"]["bands"]
+    d = decode(store.X[i], bands, ex)
+    jrc, thr = d["jrc_occurrence"], P["jrc_threshold"]
+    if method == "otsu_global":
+        return b05.rule_predict(d["post_VV"] < P["otsu_global_vv_db"], jrc, thr)
+    if method == "otsu_local":
+        return b05.rule_predict(d["post_VV"] < P["otsu_local_by_window"][store.windows[i]], jrc, thr)
+    if method == "change":
+        return b05.rule_predict((d["diff_VV"] < P["change_t_diff_db"]) & (d["post_VV"] < P["change_t_water_db"]), jrc, thr)
+    chE = cfg["input_sets"]["E"]
+    F = np.moveaxis(build_inputs(store.X[i:i + 1], bands, ex, chE), 1, -1).reshape(-1, len(chE))
+    return P["_rf"].predict(np.nan_to_num(F)).astype(np.uint8).reshape(store.Y[i].shape)
+
+
+def otsu_by_window(store, idx, cfg) -> dict:
+    """One Otsu threshold per window from all its valid post-VV pixels (unsupervised)."""
+    b05 = _mod("05_baselines")
+    ex, bands = cfg["export"], cfg["export"]["bands"]
+    out = {}
+    for w in np.unique(store.windows[idx]):
+        ii = [i for i in idx if store.windows[i] == w]
+        v = np.concatenate([decode(store.X[i], bands, ex)["post_VV"][store.Y[i] != 255] for i in ii])
+        out[w] = b05.otsu(v[np.isfinite(v)]) if np.isfinite(v).sum() > 100 else -15.0
+    return out
+
+
+def evaluate(store, idx, cfg, P, methods, wc_band, urban) -> list[dict]:
+    rows = []
+    for m in methods:
+        acc = {}
+        for i in idx:
+            y = store.Y[i]
+            p = predict(store, i, cfg, P, m)
+            u = store.X[i, wc_band] == urban
+            keys = ["all", f"aoi__{store.aoi[i]}", f"prov__{store.meta[i].get('label_quality', 'na')}"]
+            for k in keys:
+                acc[k] = acc.get(k, 0) + confusion(y, p)
+            for name, mask in (("stratum__urban", u), ("stratum__open", ~u)):
+                acc[name] = acc.get(name, 0) + confusion(np.where(mask, y, 255), p)
+        for k, cm in acc.items():
+            met = metrics_from_cm(cm)
+            rows.append({"method": m, "key": k, **{f"flood_{a}": b for a, b in flood_scores(cm).items()},
+                         "iou_permanent": met["iou_permanent"], "iou_other": met["iou_other"], "miou": met["miou"],
+                         "cm": json.dumps(cm.astype(int).tolist())})
+    return rows
+
+
+def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=["cv", "test"])
+    ap.add_argument("--methods", nargs="*", default=ALL)
+    ap.add_argument("--per-patch", type=int, default=60, help="training pixels per class per patch")
+    args = ap.parse_args(argv)
+    cfg = load_config()
+    cv = _mod("12_cv_v2")
+    drive = drive or Path(cfg["project"]["drive_root"])
+    outputs = outputs or ROOT / cfg["paths"]["outputs"]
+    seed = cfg["cv"]["seed"]
+    bands = cfg["export"]["bands"]
+    wc_band, urban = bands.index("worldcover"), cfg["ancillary"]["worldcover"]["urban_class"]
+    folds = pd.read_csv(outputs / "cv_v2_folds.csv", dtype={"aoi_id": str, "cv_group": str})
+    excl = cv.read_excluded([outputs / "visual_check_exclude.csv", outputs / "visual_check_v2pool_exclude.csv"])
+    pool = cv.pool_store(drive, folds, excl)
+    fold_of = folds.set_index("aoi_id").fold.to_dict()
+    pf = np.array([fold_of[a] for a in pool.aoi])
+    print(f"pool: {len(pool)} patches, {len(set(pool.windows))} windows, {len(excl)} excluded")
+
+    if args.cmd == "cv":
+        rows = []
+        for k in sorted(set(pf)):
+            t0 = time.time()
+            tr, va = np.flatnonzero(pf != k), np.flatnonzero(pf == k)
+            P = fit(pool, tr, cfg, args.methods, args.per_patch, seed)
+            if "otsu_local" in args.methods:
+                P["otsu_local_by_window"] = otsu_by_window(pool, va, cfg)
+            for r in evaluate(pool, va, cfg, P, args.methods, wc_band, urban):
+                rows.append({"fold": k, **r})
+            print(f"  fold {k}: {time.time() - t0:.0f}s  change thresholds "
+                  f"{P.get('change_t_diff_db')}/{P.get('change_t_water_db')} dB")
+        df = pd.DataFrame(rows)
+        df.to_csv(outputs / "baselines_v2_cv_per_fold.csv", index=False)
+        # pooled out-of-fold: sum confusion matrices over folds
+        out = []
+        for (m, key), g in df.groupby(["method", "key"]):
+            cm = sum(np.array(json.loads(c)) for c in g.cm)
+            met = metrics_from_cm(cm)
+            out.append({"method": m, "key": key, **{f"flood_{a}": b for a, b in flood_scores(cm).items()},
+                        "iou_permanent": met["iou_permanent"], "iou_other": met["iou_other"], "miou": met["miou"]})
+        res = pd.DataFrame(out)
+        res.to_csv(outputs / "baselines_v2_cv.csv", index=False)
+        print("\npooled out-of-fold (compare with cv_v2_summary.csv):")
+        print(res[res.key == "all"].drop(columns="key").round(3).to_string(index=False))
+        return 0
+
+    # test: fit on the whole pool, lock, then read the test once
+    lock_p = outputs / "baselines_v2_params.json"
+    P = fit(pool, np.arange(len(pool)), cfg, args.methods, args.per_patch, seed)
+    lock = {k: v for k, v in P.items() if not k.startswith("_")}
+    lock["locked_at"] = time.strftime("%Y-%m-%d %H:%M")
+    if lock_p.exists():
+        old = json.loads(lock_p.read_text())
+        same = all(old.get(k) == lock.get(k) for k in lock if k not in ("locked_at", "rf_importance"))
+        if not same:
+            raise SystemExit(f"{lock_p} exists with other parameters: the baseline test was already opened")
+    else:
+        lock_p.write_text(json.dumps(lock, indent=2))
+    test = PatchStore(drive / "data" / "patches_v2test", "test")
+    tidx = np.arange(len(test))
+    if "otsu_local" in args.methods:
+        P["otsu_local_by_window"] = otsu_by_window(test, tidx, cfg)
+    res = pd.DataFrame(evaluate(test, tidx, cfg, P, args.methods, wc_band, urban))
+    res.to_csv(outputs / "baselines_v2_test.csv", index=False)
+    print(res[res.key == "all"].drop(columns=["key", "cm"]).round(3).to_string(index=False))
+    print(f"\nSaved {lock_p.name}, baselines_v2_test.csv (keys: all, aoi__, prov__, stratum__)")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -125,6 +125,30 @@ def test_cv_smoke_folds_train_summary_final(tmp_path, monkeypatch):
     assert cv.main(["final", *common[:2], "--max-steps", "1", "--no-pretrained"], drive=drive, outputs=outputs) == 0
     lock = json.loads((rd / "final_C_s42" / "LOCK.json").read_text())
     assert 0 < lock["threshold_flood"] < 1 and lock["n_folds"] == 2
+    with pytest.raises(SystemExit):                                    # only pre-registered seeds
+        cv.main(["final", "--set", "C", "--seed", "7", "--max-steps", "1", "--no-pretrained"], drive=drive, outputs=outputs)
+    # test opening: refused until all final seeds are locked
+    t13 = _load("13_test_v2")
+    with pytest.raises(SystemExit):
+        t13.main(["--set", "C"], drive=drive, outputs=outputs)
+    for sd in ("1337", "2026"):
+        assert cv.main(["final", "--set", "C", "--seed", sd, "--max-steps", "1", "--no-pretrained"],
+                       drive=drive, outputs=outputs) == 0
+    t34._window(stacks, "T9_w00", seed=9)
+    pd.DataFrame([{"name": "T9_w00", "aoi_id": "T9", "storm_group": "S9", "split": "test",
+                   "label_quality": "analyst_philsa", "kind": "eval"}]).to_csv(outputs / "phase2_v2test_manifest.csv", index=False)
+    assert _load("04_make_patches").main(stacks=stacks, patches_root=drive / "data" / "patches_v2test", out=outputs,
+                                         fig_dir=tmp_path / "f", tag="_v2test") == 0
+    assert t13.main(["--set", "C"], drive=drive, outputs=outputs) == 0
+    summ = pd.read_csv(outputs / "test_v2_C_summary.csv", index_col=0)
+    assert {"flood_iou_mean", "flood_iou_std", "flood_f2_mean"} <= set(summ.columns)
+    assert set(pd.read_csv(outputs / "test_v2_C_per_seed.csv").seed) == {42, 1337, 2026}
+    assert (outputs / "test_v2_C_strata.csv").exists() and (outputs / "test_v2_C_hists.npz").exists()
+    assert t13.main(["--set", "C"], drive=drive, outputs=outputs) == 0          # same locks: allowed
+    lk = rd / "final_C_s2026" / "LOCK.json"
+    d = json.loads(lk.read_text()); d["epochs"] += 1; lk.write_text(json.dumps(d))
+    with pytest.raises(SystemExit):                                        # changed lock: refused
+        t13.main(["--set", "C"], drive=drive, outputs=outputs)
 
 
 def test_config_v2_block():

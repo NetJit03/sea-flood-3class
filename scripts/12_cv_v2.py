@@ -8,7 +8,8 @@ here: it is opened once, by scripts/13_test_v2.py, after the final model and thr
   python scripts/12_cv_v2.py train --set B                # all folds of set B (skips finished folds; resumes)
   python scripts/12_cv_v2.py train --set B --folds 0,1    # only some folds (several Colab sessions)
   python scripts/12_cv_v2.py summary                      # every set: pooled out-of-fold metrics + F2 threshold
-  python scripts/12_cv_v2.py final --set B                # retrain on the whole pool, threshold from CV
+  python scripts/12_cv_v2.py final --set B --seed 42      # retrain on the whole pool, threshold from CV;
+                                                          # repeat with --seed 1337 and --seed 2026 (row 47)
 
 Per fold: normalisation stats and curriculum difficulty from the fold's TRAINING windows only;
 checkpoint = epoch with the best validation flood F2 (over thresholds); out-of-fold predictions are
@@ -39,6 +40,7 @@ from src.utils import load_config, load_events_v2, set_seed, site_clusters  # no
 from src.utils.seed import seed_worker  # noqa: E402
 
 V1_SPLITS = ("train", "val", "test")
+FINAL_SEEDS = [42, 1337, 2026]   # DESIGN row 47: every one is trained and tested; report mean +- SD
 
 
 # ------------------------------------------------------------------ data
@@ -275,6 +277,8 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
         p.add_argument("--no-pretrained", action="store_true")
         if name == "train":
             p.add_argument("--folds", default="", help="comma list, e.g. 0,1,2 (default all)")
+        else:
+            p.add_argument("--cv-seed", type=int, default=42, help="seed of the CV runs that give epochs and threshold")
     sub.add_parser("summary")
     args = ap.parse_args(argv)
     cfg = load_config()
@@ -312,8 +316,12 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
             run_training(cfg, store, np.flatnonzero(pf != k), np.flatnonzero(pf == k), args.set, args.seed,
                          runs_root / name, ckpt_root / name, ep, True, not args.no_pretrained, args.max_steps)
         return 0
-    # final: whole pool, fixed epochs = median best epoch over finished folds + 1, threshold from CV
-    done = sorted(runs_root.glob(f"cv_{args.set}_s{args.seed}_f*/result.json"))
+    # final: whole pool, fixed epochs = median best epoch over finished CV folds + 1, threshold from CV.
+    # The CV (seed --cv-seed) fixes epochs and threshold; the final model is trained once per seed in
+    # FINAL_SEEDS (DESIGN row 47) and every seed is evaluated on the test (mean +- SD, no picking).
+    if args.seed not in FINAL_SEEDS:
+        raise SystemExit(f"final seeds are pre-registered as {FINAL_SEEDS} (DESIGN row 47)")
+    done = sorted(runs_root.glob(f"cv_{args.set}_s{args.cv_seed}_f*/result.json"))
     if len(done) < len(set(pf)):
         raise SystemExit(f"only {len(done)}/{len(set(pf))} folds finished for set {args.set}: finish CV first")
     n_ep = args.epochs or int(np.median([json.loads(p.read_text())["best_epoch"] for p in done])) + 1
@@ -322,8 +330,10 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
     name = f"final_{args.set}_s{args.seed}"
     res = run_training(cfg, store, np.arange(len(store)), np.array([], int), args.set, args.seed,
                        runs_root / name, ckpt_root / name, n_ep, False, not args.no_pretrained, args.max_steps)
-    lock = {"run": name, "input_set": args.set, "epochs": n_ep, "threshold_flood": thr, "f_beta": beta,
-            "n_folds": len(done), "locked_at": time.strftime("%Y-%m-%d %H:%M"), "n_pool_patches": len(store)}
+    lock = {"run": name, "input_set": args.set, "seed": args.seed, "cv_seed": args.cv_seed, "epochs": n_ep,
+            "threshold_flood": thr, "f_beta": beta, "n_folds": len(done), "final_seeds": FINAL_SEEDS,
+            "locked_at": time.strftime("%Y-%m-%d %H:%M"), "n_pool_patches": len(store),
+            "checkpoint": str(ckpt_root / name / "best.pt")}
     (runs_root / name / "LOCK.json").write_text(json.dumps(lock, indent=2))
     print(f"Final model locked: {lock}")
     return 0 if res else 1

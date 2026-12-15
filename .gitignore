@@ -28,3 +28,6 @@ venv/
 *.json.key
 credentials*.json
 .DS_Store
+
+# outputs/ is a symlink to Drive in Colab (setup notebook)
+outputs

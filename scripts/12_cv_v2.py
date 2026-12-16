@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -96,6 +97,25 @@ def fold_stats(store: PatchStore, idx: np.ndarray, bands, ex, n_patch: int, seed
         for c in CHANNELS:
             samples[c].append(d[c].reshape(-1)[take])
     return running_stats(samples)
+
+
+# ------------------------------------------------------------------ checkpoints
+def atomic_save(obj, path: Path) -> None:
+    """Write to a temp file, then rename: a stop or disconnect mid-write never leaves a broken file."""
+    tmp = path.with_name(path.name + ".tmp")
+    torch.save(obj, tmp)
+    os.replace(tmp, path)
+
+
+def try_load(path: Path, device):
+    """Checkpoint or None if it is unreadable (e.g. truncated by a disconnect before Drive synced it)."""
+    try:
+        return torch.load(path, map_location=device, weights_only=False)
+    except Exception as e:  # noqa: BLE001
+        bad = path.with_name(path.name + ".corrupt")
+        os.replace(path, bad)
+        print(f"WARNING: {path} is unreadable ({type(e).__name__}); moved to {bad.name}; this fold restarts from epoch 0")
+        return None
 
 
 # ------------------------------------------------------------------ model
@@ -175,8 +195,8 @@ def run_training(cfg, store: PatchStore, tr_idx, va_idx, input_set: str, seed: i
     fb = f"f{beta:g}"
 
     start, best, best_ep, hist = 0, -1.0, -1, []
-    if (cdir / "last.pt").exists():
-        ck = torch.load(cdir / "last.pt", map_location=device, weights_only=False)
+    ck = try_load(cdir / "last.pt", device) if (cdir / "last.pt").exists() else None
+    if ck is not None:
         model.load_state_dict(ck["model"]); opt.load_state_dict(ck["opt"]); sched.load_state_dict(ck["sched"])
         start, best, best_ep, hist = ck["epoch"] + 1, ck["best"], ck["best_ep"], ck["hist"]
         print(f"[resume] {rdir.name} from epoch {start}")
@@ -218,15 +238,15 @@ def run_training(cfg, store: PatchStore, tr_idx, va_idx, input_set: str, seed: i
             score = row["val_" + fb]
             if score > best:
                 best, best_ep = score, ep
-                torch.save({"model": model.state_dict(), "channels": ch, "epoch": ep, "meta": meta}, cdir / "best.pt")
+                atomic_save({"model": model.state_dict(), "channels": ch, "epoch": ep, "meta": meta}, cdir / "best.pt")
                 np.savez(rdir / "oof_hist.npz", all=h, **{f"aoi__{a}": v for a, v in per.items()})
         else:
             best_ep = ep
-            torch.save({"model": model.state_dict(), "channels": ch, "epoch": ep, "meta": meta}, cdir / "best.pt")
+            atomic_save({"model": model.state_dict(), "channels": ch, "epoch": ep, "meta": meta}, cdir / "best.pt")
         row["sec"] = time.time() - t0
         hist.append(row)
-        torch.save({"model": model.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(), "epoch": ep,
-                    "best": best, "best_ep": best_ep, "hist": hist}, cdir / "last.pt")
+        atomic_save({"model": model.state_dict(), "opt": opt.state_dict(), "sched": sched.state_dict(), "epoch": ep,
+                     "best": best, "best_ep": best_ep, "hist": hist}, cdir / "last.pt")
         pd.DataFrame(hist).to_csv(rdir / "history.csv", index=False)
         print(f"  ep {ep:02d} loss {row['train_loss']:.4f}" + (f" val_loss {row['val_loss']:.4f} | flood F2 {row['val_' + fb]:.3f} @ t={row['val_thr']:.2f}"
               f" | @0.5 IoU {row['val_iou_flood_t050']:.3f} R {row['val_recall_flood_t050']:.3f} P {row['val_precision_flood_t050']:.3f}"

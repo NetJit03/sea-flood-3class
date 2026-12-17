@@ -7,7 +7,7 @@
 
 Then `12_cv_v2.py final --set D --seed 42/1337/2026` reads decision.json and trains the winner.
 
-Search: Optuna RandomSampler(seed 42) over lr (1e-4..1e-3, log), lovasz_weight (0.25..2, log),
+Search: Optuna RandomSampler (seed 42, +number of earlier trials when a session resumes) over lr (1e-4..1e-3, log), lovasz_weight (0.25..2, log),
 curriculum_hard_share (0.1..0.5); trial 0 = current defaults. Each trial trains the TUNE folds in a
 fixed order (hardest first); after each fold the pooled out-of-fold flood F2 (best threshold) is
 reported and the trial is pruned by the median stopping rule (Optuna MedianPruner, after 4 trials).
@@ -136,6 +136,10 @@ def cmd_tune(c: Ctx) -> int:
     study = optuna.create_study(study_name="tune_v2", storage=f"sqlite:///{local}", load_if_exists=True,
                                 direction="maximize", sampler=optuna.samplers.RandomSampler(seed=42),
                                 pruner=optuna.pruners.MedianPruner(n_startup_trials=4, n_warmup_steps=0))
+    # A fresh RandomSampler(seed=42) replays the same sequence in every new session, so a resumed study
+    # would repeat the parameters already tried. Seed each session by the trials already in the study.
+    study.sampler = optuna.samplers.RandomSampler(seed=42 + len(study.trials))
+    print(f"study: {len(study.trials)} trials so far; sampler seed {42 + len(study.trials)}")
     S = optuna.trial.TrialState
     for t in study.get_trials(deepcopy=False, states=(S.RUNNING,)):     # died with the last session
         study.tell(t.number, state=S.FAIL)

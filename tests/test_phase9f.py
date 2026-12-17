@@ -73,6 +73,13 @@ def test_tune_cv_decide_final(tmp_path, monkeypatch):
     # resume: running again with the deadline passed and min reached starts nothing new
     assert t.main(["tune", *common, "--min-trials", "3", "--until", "2000-01-01 00:00", "--max-epochs", "2"],
                   drive=drive, outputs=outputs) == 0
+    # a later session must not replay the parameters already tried
+    assert t.main(["tune", *common, "--min-trials", "5", "--until", "2000-01-01 00:00", "--max-epochs", "2"],
+                  drive=drive, outputs=outputs) == 0
+    import optuna
+    st = optuna.load_study(study_name="tune_v2", storage=f"sqlite:///{outputs / 'tune_v2' / 'study.db'}")
+    ps = [t.phash(x.params) for x in st.trials if x.state.name in ("COMPLETE", "PRUNED")]
+    assert len(ps) == 5 and len(set(ps)) == 5
     assert t.main(["cv", *common, "--epochs", "2"], drive=drive, outputs=outputs) == 0
     bp = json.loads((outputs / "tune_v2" / "best_params.json").read_text())
     assert {"lr", "lovasz_weight", "curriculum_hard_share", "trial"} <= set(bp)

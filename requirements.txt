@@ -31,3 +31,6 @@ pytest>=7.4
 
 # NOTE: exact versions used for the reported results are frozen in
 # requirements-lock.txt at Phase 9 (pip freeze > requirements-lock.txt).
+
+# Hyperparameter tuning (Phase 9f)
+optuna>=3.6

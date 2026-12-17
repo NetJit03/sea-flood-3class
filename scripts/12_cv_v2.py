@@ -357,17 +357,35 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
     # FINAL_SEEDS (DESIGN row 47) and every seed is evaluated on the test (mean +- SD, no picking).
     if args.seed not in FINAL_SEEDS:
         raise SystemExit(f"final seeds are pre-registered as {FINAL_SEEDS} (DESIGN row 47)")
-    done = sorted(runs_root.glob(f"cv_{args.set}_s{args.cv_seed}_f*/result.json"))
-    if len(done) < len(set(pf)):
-        raise SystemExit(f"only {len(done)}/{len(set(pf))} folds finished for set {args.set}: finish CV first")
-    n_ep = args.epochs or int(np.median([json.loads(p.read_text())["best_epoch"] for p in done])) + 1
-    s = summarize(runs_root, outputs, beta, sets=args.set)
-    thr = float(s[s.rule.str.startswith("cv_")].threshold.iloc[0])
+    dec_p = outputs / "tune_v2" / "decision.json"
+    dec = json.loads(dec_p.read_text()) if dec_p.exists() else None
+    hyper = {"lr": cfg["train"]["lr"], "lovasz_weight": cfg["train_v2"]["lovasz_weight"],
+             "curriculum_hard_share": cfg["train_v2"]["curriculum_hard_share"]}
+    if dec is not None and dec.get("set") == args.set:
+        # DESIGN row 50: the tuning decision (tuned vs default on the held-out decide folds) is binding
+        hyper = dec["params_winner"]
+        cfg["train"]["lr"] = float(hyper["lr"])
+        cfg["train_v2"]["lovasz_weight"] = float(hyper["lovasz_weight"])
+        cfg["train_v2"]["curriculum_hard_share"] = float(hyper["curriculum_hard_share"])
+        done = [Path(r) / "result.json" for r in dec["runs_winner"]]
+        n_ep = args.epochs or int(dec["epochs_winner"])
+        thr = float(dec["threshold_winner"])
+        print(f"using tuning decision ({dec['winner']}): {hyper}, epochs {n_ep}, threshold {thr}")
+    else:
+        if dec is None:
+            print("note: no tune_v2/decision.json -> default hyperparameters (untuned)")
+        done = sorted(runs_root.glob(f"cv_{args.set}_s{args.cv_seed}_f*/result.json"))
+        if len(done) < len(set(pf)):
+            raise SystemExit(f"only {len(done)}/{len(set(pf))} folds finished for set {args.set}: finish CV first")
+        n_ep = args.epochs or int(np.median([json.loads(p.read_text())["best_epoch"] for p in done])) + 1
+        s = summarize(runs_root, outputs, beta, sets=args.set)
+        thr = float(s[s.rule.str.startswith("cv_")].threshold.iloc[0])
     name = f"final_{args.set}_s{args.seed}"
     res = run_training(cfg, store, np.arange(len(store)), np.array([], int), args.set, args.seed,
                        runs_root / name, ckpt_root / name, n_ep, False, not args.no_pretrained, args.max_steps)
     lock = {"run": name, "input_set": args.set, "seed": args.seed, "cv_seed": args.cv_seed, "epochs": n_ep,
             "threshold_flood": thr, "f_beta": beta, "n_folds": len(done), "final_seeds": FINAL_SEEDS,
+            "hyperparameters": hyper, "tuning_winner": dec["winner"] if dec and dec.get("set") == args.set else "untuned",
             "locked_at": time.strftime("%Y-%m-%d %H:%M"), "n_pool_patches": len(store),
             "checkpoint": str(ckpt_root / name / "best.pt")}
     (runs_root / name / "LOCK.json").write_text(json.dumps(lock, indent=2))

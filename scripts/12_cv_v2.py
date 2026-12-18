@@ -9,7 +9,7 @@ here: it is opened once, by scripts/13_test_v2.py, after the final model and thr
   python scripts/12_cv_v2.py train --set B --folds 0,1    # only some folds (several Colab sessions)
   python scripts/12_cv_v2.py summary                      # every set: pooled out-of-fold metrics + F2 threshold
   python scripts/12_cv_v2.py final --set B --seed 42      # retrain on the whole pool, threshold from CV;
-                                                          # repeat with --seed 1337 and --seed 2026 (row 47)
+                                                          # repeat with --seed 1337, 2026, 2718, 3141 (rows 47, 51)
 
 Per fold: normalisation stats and curriculum difficulty from the fold's TRAINING windows only;
 checkpoint = epoch with the best validation flood F2 (over thresholds); out-of-fold predictions are
@@ -41,7 +41,7 @@ from src.utils import load_config, load_events_v2, set_seed, site_clusters  # no
 from src.utils.seed import seed_worker  # noqa: E402
 
 V1_SPLITS = ("train", "val", "test")
-FINAL_SEEDS = [42, 1337, 2026]   # DESIGN row 47: every one is trained and tested; report mean +- SD
+FINAL_SEEDS = [42, 1337, 2026, 2718, 3141]   # DESIGN rows 47 and 51: every one is trained and tested; mean +- SD
 
 
 # ------------------------------------------------------------------ data
@@ -356,7 +356,7 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
     # The CV (seed --cv-seed) fixes epochs and threshold; the final model is trained once per seed in
     # FINAL_SEEDS (DESIGN row 47) and every seed is evaluated on the test (mean +- SD, no picking).
     if args.seed not in FINAL_SEEDS:
-        raise SystemExit(f"final seeds are pre-registered as {FINAL_SEEDS} (DESIGN row 47)")
+        raise SystemExit(f"final seeds are pre-registered as {FINAL_SEEDS} (DESIGN rows 47 and 51)")
     dec_p = outputs / "tune_v2" / "decision.json"
     dec = json.loads(dec_p.read_text()) if dec_p.exists() else None
     hyper = {"lr": cfg["train"]["lr"], "lovasz_weight": cfg["train_v2"]["lovasz_weight"],

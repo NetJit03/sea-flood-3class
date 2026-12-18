@@ -71,7 +71,7 @@ python gee/00_check_s1_availability.py --project YOUR-GEE-PROJECT-ID
 
 - Every parameter lives in `configs/config.yaml`; every AOI, date and label URL in `configs/events.csv`.
 - Data split is by flood event (`event_id`); `pytest` fails if one event is spread over two splits.
-- Seeds: 42, 1337, 2026. `src/utils/seed.py` seeds Python, NumPy and PyTorch (deterministic cuDNN).
+- Seeds: 42, 1337, 2026 (v1); v2 final models: 42, 1337, 2026, 2718, 3141 (DESIGN row 51). `src/utils/seed.py` seeds Python, NumPy and PyTorch (deterministic cuDNN).
 - Exact package versions are frozen in `requirements-lock.txt` at the end of the project.
 
 ## Phase status

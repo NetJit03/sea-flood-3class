@@ -133,7 +133,7 @@ def test_cv_smoke_folds_train_summary_final(tmp_path, monkeypatch):
     t13 = _load("13_test_v2")
     with pytest.raises(SystemExit):
         t13.main(["--set", "C"], drive=drive, outputs=outputs)
-    for sd in ("1337", "2026"):
+    for sd in map(str, cv.FINAL_SEEDS[1:]):
         assert cv.main(["final", "--set", "C", "--seed", sd, "--max-steps", "1", "--no-pretrained"],
                        drive=drive, outputs=outputs) == 0
     t34._window(stacks, "T9_w00", seed=9)
@@ -144,7 +144,7 @@ def test_cv_smoke_folds_train_summary_final(tmp_path, monkeypatch):
     assert t13.main(["--set", "C"], drive=drive, outputs=outputs) == 0
     summ = pd.read_csv(outputs / "test_v2_C_summary.csv", index_col=0)
     assert {"flood_iou_mean", "flood_iou_std", "flood_f2_mean"} <= set(summ.columns)
-    assert set(pd.read_csv(outputs / "test_v2_C_per_seed.csv").seed) == {42, 1337, 2026}
+    assert set(pd.read_csv(outputs / "test_v2_C_per_seed.csv").seed) == set(cv.FINAL_SEEDS)
     assert (outputs / "test_v2_C_strata.csv").exists() and (outputs / "test_v2_C_hists.npz").exists()
     assert t13.main(["--set", "C"], drive=drive, outputs=outputs) == 0          # same locks: allowed
     lk = rd / "final_C_s2026" / "LOCK.json"

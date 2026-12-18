@@ -1,6 +1,6 @@
 """Phase 9d: open the locked v2 TEST once per input set (DESIGN rows 36, 44, 45, 47).
 
-Needs one LOCK.json per pre-registered final seed (12_cv_v2.py final --seed 42 / 1337 / 2026), all with
+Needs one LOCK.json per pre-registered final seed (12_cv_v2.py final --seed 42 / 1337 / 2026 / 2718 / 3141), all with
 the same threshold. Every seed is evaluated; results are reported as mean +- SD over seeds (no picking).
 The first run writes outputs/test_v2_opened.json; a later run for the same set is allowed only with the
 identical locks (e.g. after a crash) and is refused if anything changed. Nothing here feeds back into

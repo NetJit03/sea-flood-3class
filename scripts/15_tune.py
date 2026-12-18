@@ -5,7 +5,7 @@
   python scripts/15_tune.py cv                   # best trial -> full 10-fold CV (protocol of rows 42-44)
   python scripts/15_tune.py decide               # tuned vs default on the DECIDE folds -> decision.json
 
-Then `12_cv_v2.py final --set D --seed 42/1337/2026` reads decision.json and trains the winner.
+Then `12_cv_v2.py final --set D --seed 42/1337/2026/2718/3141` reads decision.json and trains the winner.
 
 Search: Optuna RandomSampler (seed 42, +number of earlier trials when a session resumes) over lr (1e-4..1e-3, log), lovasz_weight (0.25..2, log),
 curriculum_hard_share (0.1..0.5); trial 0 = current defaults. Each trial trains the TUNE folds in a

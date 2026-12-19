@@ -155,11 +155,27 @@ def test_cv_smoke_folds_train_summary_final(tmp_path, monkeypatch):
     b14 = _load("14_baselines_v2")
     assert b14.main(["cv", "--per-patch", "20"], drive=drive, outputs=outputs) == 0
     bcv = pd.read_csv(outputs / "baselines_v2_cv.csv")
-    assert set(bcv[bcv.key == "all"].method) == set(b14.ALL)
+    rf_t = {"rf_t", "rf_B_t", "rf_D_t"}
+    assert set(bcv[bcv.key == "all"].method) == set(b14.ALL) | rf_t
+    thr = json.loads((outputs / "baselines_v2_rf_thresholds.json").read_text())
+    assert set(thr) == {"rf", "rf_B", "rf_D"} and all(0 < v < 1 for v in thr.values())
     assert b14.main(["cv", "--per-patch", "20", "--methods", "rf_B"], drive=drive, outputs=outputs) == 0   # merge, not overwrite
-    assert set(pd.read_csv(outputs / "baselines_v2_cv.csv").query("key == 'all'").method) == set(b14.ALL)
+    assert set(pd.read_csv(outputs / "baselines_v2_cv.csv").query("key == 'all'").method) == set(b14.ALL) | rf_t
+    # another seed: separate files, then the seed summary; its test needs its own CV thresholds
+    with pytest.raises(SystemExit):
+        b14.main(["test", "--per-patch", "20", "--methods", "rf_D", "--seed", "1337"], drive=drive, outputs=outputs)
+    assert b14.main(["cv", "--per-patch", "20", "--methods", "rf_D", "--seed", "1337"], drive=drive, outputs=outputs) == 0
+    assert (outputs / "baselines_v2_cv_s1337.csv").exists() and (outputs / "baselines_v2_rf_thresholds_s1337.json").exists()
+    assert b14.main(["seeds"], drive=drive, outputs=outputs) == 0
+    sd = pd.read_csv(outputs / "baselines_v2_cv_seeds.csv", index_col=0)
+    assert sd.loc["rf_D", "n_seeds"] == 2 and sd.loc["rf_D_t", "n_seeds"] == 2 and sd.loc["rf", "n_seeds"] == 1
     assert b14.main(["test", "--per-patch", "20"], drive=drive, outputs=outputs) == 0
     assert (outputs / "baselines_v2_params.json").exists() and (outputs / "baselines_v2_test.csv").exists()
+    tt = pd.read_csv(outputs / "baselines_v2_test.csv")
+    assert set(tt[tt.key == "all"].method) == set(b14.ALL) | rf_t
+    assert b14.main(["test", "--per-patch", "20", "--methods", "rf_D", "--seed", "1337"], drive=drive, outputs=outputs) == 0
+    assert b14.main(["seeds"], drive=drive, outputs=outputs) == 0
+    assert pd.read_csv(outputs / "baselines_v2_test_seeds.csv", index_col=0).loc["rf_D_t", "n_seeds"] == 2
     assert b14.main(["test", "--per-patch", "20"], drive=drive, outputs=outputs) == 0      # same fit: allowed
     lp = outputs / "baselines_v2_params.json"
     d = json.loads(lp.read_text()); d["change_t_diff_db"] = 99; lp.write_text(json.dumps(d))

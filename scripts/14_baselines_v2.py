@@ -9,6 +9,12 @@ the whole pool and written to outputs/baselines_v2_params.json BEFORE the test i
   change      : flood = (post - pre VV < t_diff) & (post VV < t_water), grid search for flood IoU
   rf          : per-pixel Random Forest on input set E, class-balanced training sample
   rf_B, rf_D  : the same Random Forest on input sets B and D (same pixel sample; DESIGN row 52)
+  RF output   : argmax class (method name as above) AND p(flood) cut at the threshold picked on the pooled
+                out-of-fold histograms of the same seed, by the U-Net rule of row 44 (method name + "_t";
+                DESIGN row 53). Repeat with --seed for the seed spread (files get a _s{seed} suffix).
+
+  python scripts/14_baselines_v2.py cv --methods rf rf_B rf_D --seed 1337
+  python scripts/14_baselines_v2.py seeds              # mean +- SD over the seeds run so far (cv and test)
   Rule methods: permanent = JRC occurrence >= 80, flood = water & not permanent.
 
   python scripts/14_baselines_v2.py cv                  # out-of-fold metrics -> outputs/baselines_v2_cv.csv
@@ -32,7 +38,7 @@ sys.path.insert(0, str(ROOT))
 from src.data.dataset import PatchStore  # noqa: E402
 from src.data.features import build_inputs, decode  # noqa: E402
 from src.eval.metrics import confusion, metrics_from_cm  # noqa: E402
-from src.train.cv import flood_scores  # noqa: E402
+from src.train.cv import N_BINS, cm_at_threshold, flood_scores, joint_hist, pick_threshold  # noqa: E402
 from src.utils import load_config  # noqa: E402
 
 ALL = ["otsu_global", "otsu_local", "change", "rf", "rf_B", "rf_D"]
@@ -108,6 +114,18 @@ def predict(store, i, cfg, P, method) -> np.ndarray:
     return P["_" + method].predict(np.nan_to_num(F)).astype(np.uint8).reshape(store.Y[i].shape)
 
 
+def rf_proba(store, i, cfg, P, method) -> np.ndarray:
+    """(3, H, W) class probabilities of the RF (columns mapped by rf.classes_)."""
+    ex, bands = cfg["export"], cfg["export"]["bands"]
+    chX = cfg["input_sets"][rf_set(method)]
+    F = np.moveaxis(build_inputs(store.X[i:i + 1], bands, ex, chX), 1, -1).reshape(-1, len(chX))
+    rf = P["_" + method]
+    pr = rf.predict_proba(np.nan_to_num(F))
+    out = np.zeros((F.shape[0], 3), np.float32)
+    out[:, rf.classes_.astype(int)] = pr
+    return out.T.reshape((3,) + store.Y[i].shape)
+
+
 def otsu_by_window(store, idx, cfg) -> dict:
     """One Otsu threshold per window from all its valid post-VV pixels (unsupervised)."""
     b05 = _mod("05_baselines")
@@ -120,38 +138,81 @@ def otsu_by_window(store, idx, cfg) -> dict:
     return out
 
 
-def evaluate(store, idx, cfg, P, methods, wc_band, urban) -> list[dict]:
+def cm_row(method, key, cm) -> dict:
+    met = metrics_from_cm(cm)
+    return {"method": method, "key": key, **{f"flood_{a}": b for a, b in flood_scores(cm).items()},
+            "iou_permanent": met["iou_permanent"], "iou_other": met["iou_other"], "miou": met["miou"],
+            "cm": json.dumps(np.asarray(cm).astype(int).tolist())}
+
+
+def evaluate(store, idx, cfg, P, methods, wc_band, urban, hists: dict | None = None) -> list[dict]:
+    """Argmax confusion rows for every method; for RF methods also adds joint histograms to `hists`
+    (method -> key -> (3, N_BINS, 2)) so that p(flood) can be cut at a threshold afterwards."""
     rows = []
     for m in methods:
-        acc = {}
+        acc, hm = {}, {}
         for i in idx:
             y = store.Y[i]
-            p = predict(store, i, cfg, P, m)
+            if m.startswith("rf"):
+                pr = rf_proba(store, i, cfg, P, m)
+                p = pr.argmax(0).astype(np.uint8)
+            else:
+                p = predict(store, i, cfg, P, m)
             u = store.X[i, wc_band] == urban
             keys = ["all", f"aoi__{store.aoi[i]}", f"prov__{store.meta[i].get('label_quality', 'na')}"]
             for k in keys:
                 acc[k] = acc.get(k, 0) + confusion(y, p)
             for name, mask in (("stratum__urban", u), ("stratum__open", ~u)):
                 acc[name] = acc.get(name, 0) + confusion(np.where(mask, y, 255), p)
-        for k, cm in acc.items():
-            met = metrics_from_cm(cm)
-            rows.append({"method": m, "key": k, **{f"flood_{a}": b for a, b in flood_scores(cm).items()},
-                         "iou_permanent": met["iou_permanent"], "iou_other": met["iou_other"], "miou": met["miou"],
-                         "cm": json.dumps(cm.astype(int).tolist())})
+            if m.startswith("rf") and hists is not None:
+                h = joint_hist(pr[None], y[None])
+                for k in keys:
+                    hm[k] = hm.get(k, 0) + h
+                for name, mask in (("stratum__urban", u), ("stratum__open", ~u)):
+                    hm[name] = hm.get(name, 0) + joint_hist(pr[None], np.where(mask, y, 255)[None])
+        rows += [cm_row(m, k, cm) for k, cm in acc.items()]
+        if hm:
+            d = hists.setdefault(m, {})
+            for k, h in hm.items():
+                d[k] = d.get(k, 0) + h
     return rows
+
+
+def thresholded_rows(hists: dict, thresholds: dict) -> list[dict]:
+    return [{**cm_row(m + "_t", k, cm_at_threshold(h, thresholds[m])), "threshold": thresholds[m]}
+            for m, d in hists.items() if m in thresholds for k, h in d.items()]
+
+
+def save_hists(path: Path, hists: dict, replace_methods) -> dict:
+    """Merge into the npz at path (methods run now replace their old entries); returns the merged dict."""
+    old = {}
+    if path.exists():
+        z = np.load(path)
+        for key in z.files:
+            m, k = key.split("::", 1)
+            if m not in replace_methods:
+                old.setdefault(m, {})[k] = z[key]
+    old.update(hists)
+    np.savez_compressed(path, **{f"{m}::{k}": h for m, d in old.items() for k, h in d.items()})
+    return old
 
 
 def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=["cv", "test"])
+    ap.add_argument("cmd", choices=["cv", "test", "seeds"])
     ap.add_argument("--methods", nargs="*", default=ALL)
     ap.add_argument("--per-patch", type=int, default=60, help="training pixels per class per patch")
+    ap.add_argument("--seed", type=int, default=None, help="pixel sample + RF seed (default cv.seed = 42; row 53)")
     args = ap.parse_args(argv)
     cfg = load_config()
     cv = _mod("12_cv_v2")
     drive = drive or Path(cfg["project"]["drive_root"])
     outputs = outputs or ROOT / cfg["paths"]["outputs"]
-    seed = cfg["cv"]["seed"]
+    seed = cfg["cv"]["seed"] if args.seed is None else args.seed
+    sfx = "" if seed == cfg["cv"]["seed"] else f"_s{seed}"
+    beta = cfg["train_v2"]["f_beta"]
+    if args.cmd == "seeds":
+        return seed_summary(outputs, cfg["cv"]["seed"], cv.FINAL_SEEDS)
     bands = cfg["export"]["bands"]
     wc_band, urban = bands.index("worldcover"), cfg["ancillary"]["worldcover"]["urban_class"]
     folds = pd.read_csv(outputs / "cv_v2_folds.csv", dtype={"aoi_id": str, "cv_group": str})
@@ -162,19 +223,19 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
     print(f"pool: {len(pool)} patches, {len(set(pool.windows))} windows, {len(excl)} excluded")
 
     if args.cmd == "cv":
-        rows = []
+        rows, hists = [], {}
         for k in sorted(set(pf)):
             t0 = time.time()
             tr, va = np.flatnonzero(pf != k), np.flatnonzero(pf == k)
             P = fit(pool, tr, cfg, args.methods, args.per_patch, seed)
             if "otsu_local" in args.methods:
                 P["otsu_local_by_window"] = otsu_by_window(pool, va, cfg)
-            for r in evaluate(pool, va, cfg, P, args.methods, wc_band, urban):
+            for r in evaluate(pool, va, cfg, P, args.methods, wc_band, urban, hists):
                 rows.append({"fold": k, **r})
             print(f"  fold {k}: {time.time() - t0:.0f}s  change thresholds "
                   f"{P.get('change_t_diff_db')}/{P.get('change_t_water_db')} dB")
         df = pd.DataFrame(rows)
-        pf_csv = outputs / "baselines_v2_cv_per_fold.csv"
+        pf_csv = outputs / f"baselines_v2_cv_per_fold{sfx}.csv"
         if pf_csv.exists():                      # keep methods fitted in an earlier run (e.g. adding rf_B, rf_D)
             old = pd.read_csv(pf_csv)
             df = pd.concat([old[~old.method.isin(args.methods)], df], ignore_index=True)
@@ -186,16 +247,36 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
             met = metrics_from_cm(cm)
             out.append({"method": m, "key": key, **{f"flood_{a}": b for a, b in flood_scores(cm).items()},
                         "iou_permanent": met["iou_permanent"], "iou_other": met["iou_other"], "miou": met["miou"]})
+        # RF p(flood) cut at the pooled out-of-fold F2 threshold of this seed (row 44 rule, row 53)
+        hists = save_hists(outputs / f"baselines_v2_cv_rf_hists{sfx}.npz", hists, args.methods)
+        thr_p = outputs / f"baselines_v2_rf_thresholds{sfx}.json"
+        thr = json.loads(thr_p.read_text()) if thr_p.exists() else {}
+        thr.update({m: pick_threshold(d["all"], beta) for m, d in hists.items() if m in args.methods})
+        thr_p.write_text(json.dumps(thr, indent=2))
+        out += [{k: v for k, v in r.items() if k != "cm"} for r in thresholded_rows(hists, thr)]
         res = pd.DataFrame(out)
-        res.to_csv(outputs / "baselines_v2_cv.csv", index=False)
+        res.insert(0, "seed", seed)
+        res.to_csv(outputs / f"baselines_v2_cv{sfx}.csv", index=False)
+        print(f"\nRF thresholds (pooled OOF F2, seed {seed}): {thr}")
         print("\npooled out-of-fold (compare with cv_v2_summary.csv):")
-        print(res[res.key == "all"].drop(columns="key").round(3).to_string(index=False))
+        print(res[res.key == "all"].drop(columns=["key", "seed"]).round(3).to_string(index=False))
         return 0
 
     # test: fit on the whole pool, lock, then read the test once
-    lock_p = outputs / "baselines_v2_params.json"
+    lock_p = outputs / f"baselines_v2_params{sfx}.json"
+    rf_m = [m for m in args.methods if m.startswith("rf")]
+    thr = {}
+    if rf_m:
+        thr_p = outputs / f"baselines_v2_rf_thresholds{sfx}.json"
+        thr = json.loads(thr_p.read_text()) if thr_p.exists() else {}
+        miss = [m for m in rf_m if m not in thr]
+        if miss:
+            raise SystemExit(f"no CV threshold for {miss} with seed {seed}: run `14_baselines_v2.py cv --methods "
+                             f"{' '.join(miss)} --seed {seed}` first (row 53)")
+        thr = {m: thr[m] for m in rf_m}
     P = fit(pool, np.arange(len(pool)), cfg, args.methods, args.per_patch, seed)
     lock = {k: v for k, v in P.items() if not k.startswith("_")}
+    lock.update({"seed": seed, "rf_thresholds": thr})
     lock["locked_at"] = time.strftime("%Y-%m-%d %H:%M")
     if lock_p.exists():
         old = json.loads(lock_p.read_text())
@@ -208,10 +289,44 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
     tidx = np.arange(len(test))
     if "otsu_local" in args.methods:
         P["otsu_local_by_window"] = otsu_by_window(test, tidx, cfg)
-    res = pd.DataFrame(evaluate(test, tidx, cfg, P, args.methods, wc_band, urban))
-    res.to_csv(outputs / "baselines_v2_test.csv", index=False)
-    print(res[res.key == "all"].drop(columns=["key", "cm"]).round(3).to_string(index=False))
-    print(f"\nSaved {lock_p.name}, baselines_v2_test.csv (keys: all, aoi__, prov__, stratum__)")
+    hists = {}
+    rows = evaluate(test, tidx, cfg, P, args.methods, wc_band, urban, hists)
+    rows += thresholded_rows(hists, thr)
+    res = pd.DataFrame(rows)
+    res.insert(0, "seed", seed)
+    t_csv = outputs / f"baselines_v2_test{sfx}.csv"
+    if t_csv.exists():                           # keep methods evaluated in an earlier run
+        old = pd.read_csv(t_csv)
+        res = pd.concat([old[~old.method.str.replace("_t$", "", regex=True).isin(args.methods)], res], ignore_index=True)
+    res.to_csv(t_csv, index=False)
+    if hists:
+        save_hists(outputs / f"baselines_v2_test_rf_hists{sfx}.npz", hists, args.methods)
+    print(res[res.key == "all"].drop(columns=["key", "cm", "seed"]).round(3).to_string(index=False))
+    print(f"\nSaved {lock_p.name}, {t_csv.name} (keys: all, aoi__, prov__, stratum__)")
+    return 0
+
+
+def seed_summary(outputs: Path, base_seed: int, seeds) -> int:
+    """mean +- SD over the seeds found, for the cv and test result files (key == all)."""
+    for kind in ("cv", "test"):
+        parts = []
+        for s in seeds:
+            f = outputs / f"baselines_v2_{kind}{'' if s == base_seed else f'_s{s}'}.csv"
+            if f.exists():
+                d = pd.read_csv(f)
+                d = d[d.key == "all"].copy()
+                d["seed"] = s
+                parts.append(d)
+        if not parts:
+            print(f"{kind}: no result files yet"); continue
+        d = pd.concat(parts, ignore_index=True)
+        num = ["flood_precision", "flood_recall", "flood_f2", "flood_f1", "flood_iou", "miou"]
+        g = d.groupby("method")[num].agg(["mean", "std"])
+        g.columns = [f"{a}_{b}" for a, b in g.columns]
+        g.insert(0, "n_seeds", d.groupby("method").seed.nunique())
+        g.insert(1, "seeds", d.groupby("method").seed.apply(lambda x: ";".join(map(str, sorted(set(x))))))
+        g.to_csv(outputs / f"baselines_v2_{kind}_seeds.csv")
+        print(f"\n{kind}: mean +- SD over seeds\n" + g.round(3).to_string())
     return 0
 
 

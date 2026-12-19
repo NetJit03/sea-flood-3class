@@ -7,6 +7,7 @@ here: it is opened once, by scripts/13_test_v2.py, after the final model and thr
   python scripts/12_cv_v2.py folds                        # outputs/cv_v2_folds.csv (AOI -> group -> fold)
   python scripts/12_cv_v2.py train --set B                # all folds of set B (skips finished folds; resumes)
   python scripts/12_cv_v2.py train --set B --folds 0,1    # only some folds (several Colab sessions)
+  python scripts/12_cv_v2.py train --set D --arch deeplabv3plus   # same recipe, DeepLabV3+ decoder (row 52)
   python scripts/12_cv_v2.py summary                      # every set: pooled out-of-fold metrics + F2 threshold
   python scripts/12_cv_v2.py final --set B --seed 42      # retrain on the whole pool, threshold from CV;
                                                           # repeat with --seed 1337, 2026, 2718, 3141 (rows 47, 51)
@@ -41,6 +42,7 @@ from src.utils import load_config, load_events_v2, set_seed, site_clusters  # no
 from src.utils.seed import seed_worker  # noqa: E402
 
 V1_SPLITS = ("train", "val", "test")
+ARCH_TAG = {"unet": "", "deeplabv3plus": "_dlv3p"}   # DESIGN row 52: run names cv_{set}{tag}_s.., final_{set}{tag}_s..
 FINAL_SEEDS = [42, 1337, 2026, 2718, 3141]   # DESIGN rows 47 and 51: every one is trained and tested; mean +- SD
 
 
@@ -122,8 +124,14 @@ def try_load(path: Path, device):
 def build_model(cfg: dict, in_ch: int, pretrained: bool = True):
     import segmentation_models_pytorch as smp
     t = cfg["train"]
-    return smp.Unet(encoder_name=t["encoder"], encoder_weights=t["encoder_weights"] if pretrained else None,
-                    in_channels=in_ch, classes=3)
+    kw = dict(encoder_name=t["encoder"], encoder_weights=t["encoder_weights"] if pretrained else None,
+              in_channels=in_ch, classes=3)
+    arch = t.get("model", "unet")
+    if arch == "unet":
+        return smp.Unet(**kw)
+    if arch == "deeplabv3plus":          # same encoder and weights, ASPP decoder (DESIGN row 52)
+        return smp.DeepLabV3Plus(**kw)
+    raise ValueError(f"unknown model {arch}")
 
 
 @torch.no_grad()
@@ -200,7 +208,7 @@ def run_training(cfg, store: PatchStore, tr_idx, va_idx, input_set: str, seed: i
         model.load_state_dict(ck["model"]); opt.load_state_dict(ck["opt"]); sched.load_state_dict(ck["sched"])
         start, best, best_ep, hist = ck["epoch"] + 1, ck["best"], ck["best_ep"], ck["hist"]
         print(f"[resume] {rdir.name} from epoch {start}")
-    meta = {"run": rdir.name, "input_set": input_set, "channels": ch, "seed": seed, "n_train_patches": int(len(tr_idx)),
+    meta = {"run": rdir.name, "arch": t.get("model", "unet"), "input_set": input_set, "channels": ch, "seed": seed, "n_train_patches": int(len(tr_idx)),
             "n_val_patches": int(len(va_idx)), "train_aois": sorted(set(store.aoi[tr_idx])),
             "val_aois": sorted(set(store.aoi[va_idx])) if has_val else [], "class_weights": cw.tolist(),
             "epochs_max": epochs, "loss": "ce_lovasz", "augment": tv["augment"], "curriculum_warm_epochs": n_warm,
@@ -261,11 +269,12 @@ def run_training(cfg, store: PatchStore, tr_idx, va_idx, input_set: str, seed: i
 
 
 # ------------------------------------------------------------------ summary
-def summarize(runs_root: Path, out: Path, beta: float, sets="ABCDE") -> pd.DataFrame:
+def summarize(runs_root: Path, out: Path, beta: float, sets="ABCDE", archs=tuple(ARCH_TAG), write: bool = True) -> pd.DataFrame:
     rows, per_rows = [], []
     fb = f"f{beta:g}"
-    for s in sets:
-        fold_dirs = sorted(runs_root.glob(f"cv_{s}_s*_f*"))
+    for s, arch in [(s, a) for a in archs for s in sets]:
+        tag = ARCH_TAG[arch]
+        fold_dirs = sorted(runs_root.glob(f"cv_{s}{tag}_s*_f*"))
         done = [d for d in fold_dirs if (d / "result.json").exists() and (d / "oof_hist.npz").exists()]
         if not done:
             continue
@@ -281,19 +290,20 @@ def summarize(runs_root: Path, out: Path, beta: float, sets="ABCDE") -> pd.DataF
                     per[k[5:]] = per.get(k[5:], 0) + z[k]
         thr = pick_threshold(h, beta)
         if thr <= 1 / N_BINS:
-            print(f"WARNING set {s}: best threshold {thr} is the lowest grid edge; the F2 optimum may lie below it")
+            print(f"WARNING set {s} {arch}: best threshold {thr} is the lowest grid edge; the F2 optimum may lie below it")
         tt = threshold_table(h, beta); tt.insert(0, "set", s)
-        tt.to_csv(out / f"cv_v2_threshold_table_{s}.csv", index=False)
+        if write:
+            tt.to_csv(out / f"cv_v2_threshold_table_{s}{tag}.csv", index=False)
         for name, t in (("0.50", 0.5), ("cv_" + fb, thr)):
             m = metrics_from_cm(cm_at_threshold(h, t))
-            rows.append({"set": s, "n_folds_done": len(done), "rule": name, "threshold": t, **flood_scores(cm_at_threshold(h, t), beta),
+            rows.append({"set": s, "arch": arch, "n_folds_done": len(done), "rule": name, "threshold": t, **flood_scores(cm_at_threshold(h, t), beta),
                          "iou_permanent": m["iou_permanent"], "iou_other": m["iou_other"], "miou": m["miou"],
                          "best_epochs": ";".join(str(json.loads((d / "result.json").read_text())["best_epoch"]) for d in done)})
         for a, ha in sorted(per.items()):
-            per_rows.append({"set": s, "aoi_id": a, "threshold": thr, **flood_scores(cm_at_threshold(ha, thr), beta),
+            per_rows.append({"set": s, "arch": arch, "aoi_id": a, "threshold": thr, **flood_scores(cm_at_threshold(ha, thr), beta),
                              "flood_px": int(ha[2].sum())})
     res = pd.DataFrame(rows)
-    if len(res):
+    if len(res) and write:
         res.to_csv(out / "cv_v2_summary.csv", index=False)
         pd.DataFrame(per_rows).to_csv(out / "cv_v2_per_aoi.csv", index=False)
     return res
@@ -311,6 +321,7 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
         p.add_argument("--epochs", type=int, default=None)
         p.add_argument("--max-steps", type=int, default=None, help="testing: cap steps per epoch")
         p.add_argument("--no-pretrained", action="store_true")
+        p.add_argument("--arch", choices=list(ARCH_TAG), default="unet", help="decoder (DESIGN row 52); same encoder and recipe")
         if name == "train":
             p.add_argument("--folds", default="", help="comma list, e.g. 0,1,2 (default all)")
         else:
@@ -345,10 +356,12 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
     pf = np.array([fold_of[a] for a in store.aoi])
     print(f"pool: {len(store)} patches, {len(set(store.windows))} windows, {len(excl)} windows excluded by the visual check")
     ep = args.epochs or cfg["train_v2"]["epochs"]
+    cfg["train"]["model"] = args.arch
+    tag = ARCH_TAG[args.arch]
     if args.cmd == "train":
         todo = [int(x) for x in args.folds.split(",") if x] or sorted(set(pf))
         for k in todo:
-            name = f"cv_{args.set}_s{args.seed}_f{k}"
+            name = f"cv_{args.set}{tag}_s{args.seed}_f{k}"
             run_training(cfg, store, np.flatnonzero(pf != k), np.flatnonzero(pf == k), args.set, args.seed,
                          runs_root / name, ckpt_root / name, ep, True, not args.no_pretrained, args.max_steps)
         return 0
@@ -361,7 +374,8 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
     dec = json.loads(dec_p.read_text()) if dec_p.exists() else None
     hyper = {"lr": cfg["train"]["lr"], "lovasz_weight": cfg["train_v2"]["lovasz_weight"],
              "curriculum_hard_share": cfg["train_v2"]["curriculum_hard_share"]}
-    if dec is not None and dec.get("set") == args.set:
+    use_dec = dec is not None and dec.get("set") == args.set and args.arch == "unet"   # tuning was for the U-Net only
+    if use_dec:
         # DESIGN row 50: the tuning decision (tuned vs default on the held-out decide folds) is binding
         hyper = dec["params_winner"]
         cfg["train"]["lr"] = float(hyper["lr"])
@@ -372,20 +386,20 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
         thr = float(dec["threshold_winner"])
         print(f"using tuning decision ({dec['winner']}): {hyper}, epochs {n_ep}, threshold {thr}")
     else:
-        if dec is None:
-            print("note: no tune_v2/decision.json -> default hyperparameters (untuned)")
-        done = sorted(runs_root.glob(f"cv_{args.set}_s{args.cv_seed}_f*/result.json"))
+        if dec is None or args.arch != "unet":
+            print(f"note: {args.arch}: default hyperparameters (untuned); epochs and threshold from its own CV")
+        done = sorted(runs_root.glob(f"cv_{args.set}{tag}_s{args.cv_seed}_f*/result.json"))
         if len(done) < len(set(pf)):
             raise SystemExit(f"only {len(done)}/{len(set(pf))} folds finished for set {args.set}: finish CV first")
         n_ep = args.epochs or int(np.median([json.loads(p.read_text())["best_epoch"] for p in done])) + 1
-        s = summarize(runs_root, outputs, beta, sets=args.set)
+        s = summarize(runs_root, outputs, beta, sets=args.set, archs=(args.arch,), write=False)
         thr = float(s[s.rule.str.startswith("cv_")].threshold.iloc[0])
-    name = f"final_{args.set}_s{args.seed}"
+    name = f"final_{args.set}{tag}_s{args.seed}"
     res = run_training(cfg, store, np.arange(len(store)), np.array([], int), args.set, args.seed,
                        runs_root / name, ckpt_root / name, n_ep, False, not args.no_pretrained, args.max_steps)
-    lock = {"run": name, "input_set": args.set, "seed": args.seed, "cv_seed": args.cv_seed, "epochs": n_ep,
+    lock = {"run": name, "arch": args.arch, "input_set": args.set, "seed": args.seed, "cv_seed": args.cv_seed, "epochs": n_ep,
             "threshold_flood": thr, "f_beta": beta, "n_folds": len(done), "final_seeds": FINAL_SEEDS,
-            "hyperparameters": hyper, "tuning_winner": dec["winner"] if dec and dec.get("set") == args.set else "untuned",
+            "hyperparameters": hyper, "tuning_winner": dec["winner"] if use_dec else "untuned",
             "locked_at": time.strftime("%Y-%m-%d %H:%M"), "n_pool_patches": len(store),
             "checkpoint": str(ckpt_root / name / "best.pt")}
     (runs_root / name / "LOCK.json").write_text(json.dumps(lock, indent=2))

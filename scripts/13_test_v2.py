@@ -39,12 +39,12 @@ def _load_cv():
     return m
 
 
-def read_locks(runs_root: Path, input_set: str, seeds: list[int]) -> list[dict]:
+def read_locks(runs_root: Path, input_set: str, seeds: list[int], tag: str = "", arch: str = "unet") -> list[dict]:
     locks = []
     for s in seeds:
-        p = runs_root / f"final_{input_set}_s{s}" / "LOCK.json"
+        p = runs_root / f"final_{input_set}{tag}_s{s}" / "LOCK.json"
         if not p.exists():
-            raise SystemExit(f"missing {p}: train `12_cv_v2.py final --set {input_set} --seed {s}` first (row 47)")
+            raise SystemExit(f"missing {p}: train `12_cv_v2.py final --set {input_set} --arch {arch} --seed {s}` first (rows 47, 52)")
         locks.append(json.loads(p.read_text()))
     thr = {l["threshold_flood"] for l in locks}
     if len(thr) != 1:
@@ -102,14 +102,17 @@ def scores(h: np.ndarray, t: float) -> dict:
 def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--set", choices=list("ABCDE"), required=True)
+    ap.add_argument("--arch", default="unet", choices=["unet", "deeplabv3plus"])
     args = ap.parse_args(argv)
     cfg = load_config()
     cv = _load_cv()
+    tag = cv.ARCH_TAG[args.arch]
+    cfg["train"]["model"] = args.arch
     drive = drive or Path(cfg["project"]["drive_root"])
     outputs = outputs or ROOT / cfg["paths"]["outputs"]
     runs_root = drive / "outputs" / "runs_v2"
-    locks = read_locks(runs_root, args.set, cv.FINAL_SEEDS)
-    check_opened(outputs / "test_v2_opened.json", args.set, locks)
+    locks = read_locks(runs_root, args.set, cv.FINAL_SEEDS, tag, args.arch)
+    check_opened(outputs / "test_v2_opened.json", args.set + tag, locks)
     t = locks[0]["threshold_flood"]
 
     store = PatchStore(drive / "data" / "patches_v2test", "test")
@@ -129,19 +132,19 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
         for key, h in H.items():
             all_h[f"s{lk['seed']}__{key}"] = h
             for rule, thr in (("cv_f2", t), ("0.50", 0.5)):
-                r = {"set": args.set, "seed": lk["seed"], "key": key, "rule": rule, "threshold": thr, **scores(h, thr)}
+                r = {"set": args.set, "arch": args.arch, "seed": lk["seed"], "key": key, "rule": rule, "threshold": thr, **scores(h, thr)}
                 (rows if key == "all" else per_key).append(r)
         print(f"  seed {lk['seed']}: " + ", ".join(f"{k}={v:.3f}" for k, v in scores(H['all'], t).items()
                                                      if k in ("flood_iou", "flood_recall", "flood_precision", "flood_f2", "miou")))
     ps = pd.DataFrame(rows)
-    num = [c for c in ps.columns if c not in ("set", "seed", "key", "rule", "threshold")]
+    num = [c for c in ps.columns if c not in ("set", "arch", "seed", "key", "rule", "threshold")]
     summ = ps.groupby("rule")[num].agg(["mean", "std"])
     summ.columns = [f"{a}_{b}" for a, b in summ.columns]
     pk = pd.DataFrame(per_key)
     agg = pk[pk.rule == "cv_f2"].groupby("key")[["flood_iou", "flood_f1", "flood_precision", "flood_recall", "flood_f2",
                                                   "iou_permanent", "flood_px"]].agg(["mean", "std"])
     agg.columns = [f"{a}_{b}" for a, b in agg.columns]
-    P = f"test_v2_{args.set}"
+    P = f"test_v2_{args.set}{tag}"
     ps.to_csv(outputs / f"{P}_per_seed.csv", index=False)
     summ.to_csv(outputs / f"{P}_summary.csv")
     for kind in ("aoi", "prov", "stratum"):

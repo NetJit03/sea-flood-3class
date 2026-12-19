@@ -8,6 +8,7 @@ the whole pool and written to outputs/baselines_v2_params.json BEFORE the test i
   otsu_local  : water = post VV < Otsu threshold of each window (unsupervised, no fitting)
   change      : flood = (post - pre VV < t_diff) & (post VV < t_water), grid search for flood IoU
   rf          : per-pixel Random Forest on input set E, class-balanced training sample
+  rf_B, rf_D  : the same Random Forest on input sets B and D (same pixel sample; DESIGN row 52)
   Rule methods: permanent = JRC occurrence >= 80, flood = water & not permanent.
 
   python scripts/14_baselines_v2.py cv                  # out-of-fold metrics -> outputs/baselines_v2_cv.csv
@@ -34,7 +35,11 @@ from src.eval.metrics import confusion, metrics_from_cm  # noqa: E402
 from src.train.cv import flood_scores  # noqa: E402
 from src.utils import load_config  # noqa: E402
 
-ALL = ["otsu_global", "otsu_local", "change", "rf"]
+ALL = ["otsu_global", "otsu_local", "change", "rf", "rf_B", "rf_D"]
+
+
+def rf_set(method: str) -> str:
+    return "E" if method == "rf" else method.split("_")[1]
 
 
 def _mod(name):
@@ -75,12 +80,14 @@ def fit(store, idx, cfg, methods, per_patch: int, seed: int) -> dict:
                     best = (float(iou), (td, tw))
         P["change_t_diff_db"], P["change_t_water_db"] = best[1]
         P["change_fit_iou_flood"] = best[0]
-    if "rf" in methods:
+    for m in [m for m in methods if m.startswith("rf")]:
         from sklearn.ensemble import RandomForestClassifier
+        chX = cfg["input_sets"][rf_set(m)]
+        cols = [ci[c] for c in chX]                       # same sampled pixels, subset of the set-E features
         rf = RandomForestClassifier(n_estimators=100, max_depth=16, min_samples_leaf=5, n_jobs=-1, random_state=seed)
-        rf.fit(np.nan_to_num(F), y)
-        P["_rf"] = rf
-        P["rf_importance"] = dict(zip(chE, map(float, rf.feature_importances_)))
+        rf.fit(np.nan_to_num(F[:, cols]), y)
+        P["_" + m] = rf
+        P[m.replace("rf", "rf_importance", 1)] = dict(zip(chX, map(float, rf.feature_importances_)))
     return P
 
 
@@ -96,9 +103,9 @@ def predict(store, i, cfg, P, method) -> np.ndarray:
         return b05.rule_predict(d["post_VV"] < P["otsu_local_by_window"][store.windows[i]], jrc, thr)
     if method == "change":
         return b05.rule_predict((d["diff_VV"] < P["change_t_diff_db"]) & (d["post_VV"] < P["change_t_water_db"]), jrc, thr)
-    chE = cfg["input_sets"]["E"]
-    F = np.moveaxis(build_inputs(store.X[i:i + 1], bands, ex, chE), 1, -1).reshape(-1, len(chE))
-    return P["_rf"].predict(np.nan_to_num(F)).astype(np.uint8).reshape(store.Y[i].shape)
+    chX = cfg["input_sets"][rf_set(method)]
+    F = np.moveaxis(build_inputs(store.X[i:i + 1], bands, ex, chX), 1, -1).reshape(-1, len(chX))
+    return P["_" + method].predict(np.nan_to_num(F)).astype(np.uint8).reshape(store.Y[i].shape)
 
 
 def otsu_by_window(store, idx, cfg) -> dict:
@@ -167,7 +174,11 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
             print(f"  fold {k}: {time.time() - t0:.0f}s  change thresholds "
                   f"{P.get('change_t_diff_db')}/{P.get('change_t_water_db')} dB")
         df = pd.DataFrame(rows)
-        df.to_csv(outputs / "baselines_v2_cv_per_fold.csv", index=False)
+        pf_csv = outputs / "baselines_v2_cv_per_fold.csv"
+        if pf_csv.exists():                      # keep methods fitted in an earlier run (e.g. adding rf_B, rf_D)
+            old = pd.read_csv(pf_csv)
+            df = pd.concat([old[~old.method.isin(args.methods)], df], ignore_index=True)
+        df.to_csv(pf_csv, index=False)
         # pooled out-of-fold: sum confusion matrices over folds
         out = []
         for (m, key), g in df.groupby(["method", "key"]):
@@ -188,7 +199,7 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
     lock["locked_at"] = time.strftime("%Y-%m-%d %H:%M")
     if lock_p.exists():
         old = json.loads(lock_p.read_text())
-        same = all(old.get(k) == lock.get(k) for k in lock if k not in ("locked_at", "rf_importance"))
+        same = all(old.get(k) == lock.get(k) for k in lock if k != "locked_at" and not k.startswith("rf_importance"))
         if not same:
             raise SystemExit(f"{lock_p} exists with other parameters: the baseline test was already opened")
     else:

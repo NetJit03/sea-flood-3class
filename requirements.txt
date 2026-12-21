@@ -34,3 +34,4 @@ pytest>=7.4
 
 # Hyperparameter tuning (Phase 9f)
 optuna>=3.6
+shap>=0.44              # TreeSHAP for the Random Forest (17_xai.py --rf)

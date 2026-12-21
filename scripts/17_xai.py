@@ -1,7 +1,8 @@
 """Explainability and error analysis on the v2 test (post-hoc and descriptive; nothing feeds back into a model).
 
   python scripts/17_xai.py                  # GPU recommended (~30-60 min); writes outputs/report/xai/
-  python scripts/17_xai.py --rf             # also the RF D permutation importance (CPU heavy, ~1 h)
+  python scripts/17_xai.py --rf             # also Random Forest D: permutation importance + TreeSHAP (CPU, +1-1.5 h;
+                                            # needs `pip install shap`)
 
 1. Grouped permutation importance (global; Hoehl et al. 2024; Brenning 2023 for correlated inputs).
    Groups are DATA SOURCES, permuted at the raw-band level so that derived channels follow:
@@ -19,6 +20,14 @@
    - Deletion (functional metric): remove the top-k% pixels of each map (set to 0) and track the target;
      lower area under the curve = more faithful; compared with a random order.
    Channel-group shares of |IG| inside the target mask are reported per case.
+3. Random Forest D (--rf; seed 42, refitted on the pool exactly as the locked test model: same pixel sample, seed and
+   settings, checked against baselines_v2_test.csv). The RF has no gradients and works pixel by pixel, so:
+   - global: the same grouped permutation importance as the CNNs (same permutations);
+   - local/global attribution: TreeSHAP (Lundberg et al. 2020, Nat. Mach. Intell. 2:56-67), exact Shapley values of
+     p(flood) for each of the 9 features; the additivity check (sum of SHAP + base value = p(flood)) replaces the
+     randomisation and deletion checks needed for approximate gradient maps. Global = mean |SHAP| on a class-stratified
+     sample of test pixels; local = SHAP maps on a coarse grid of the same case patches (TreeSHAP costs ~0.1-0.5 s per
+     pixel for 100 deep trees). Gini importances are not used (biased; Strobl et al. 2007, BMC Bioinformatics 8:25).
 """
 from __future__ import annotations
 
@@ -162,6 +171,169 @@ def deletion_curve(torch, f, x, order, fracs=(0, .05, .1, .2, .3, .5)):
     return out, float(np.trapezoid(out, fracs) if hasattr(np, "trapezoid") else np.trapz(out, fracs))
 
 
+GROUP_COLORS = {"post": "#0072B2", "pre": "#56B4E9", "diff": "#CC79A7", "terrain": "#8C6D31", "jrc": "#7F7F7F"}
+
+
+def shap_flood(explainer, F, k):
+    """Exact TreeSHAP values of class k for features F (n, f); handles old (list) and new (n, f, classes) shap output."""
+    sv = explainer.shap_values(F, check_additivity=False)
+    sv = sv[k] if isinstance(sv, list) else np.asarray(sv)[..., k]
+    ev = np.atleast_1d(explainer.expected_value)
+    return sv, float(ev[k] if len(ev) > 1 else ev[0])
+
+
+def rf_xai(rf, chX, thr, cfg, X, Y, chosen, cnn_share, rep, args):
+    """TreeSHAP for the RF: global (stratified test pixels) and local (coarse maps on the CNN case patches)."""
+    import time
+    try:
+        import shap
+    except ImportError:
+        print("shap is not installed: run `pip install shap` and re-run with --rf (RF permutation importance is saved)")
+        return
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import ListedColormap
+    from src.data.features import build_inputs
+    bands, ex = cfg["export"]["bands"], cfg["export"]
+    if 2 not in rf.classes_:
+        print("RF has no flood class; skip TreeSHAP"); return
+    k = list(rf.classes_).index(2)
+    explainer = shap.TreeExplainer(rf)
+    grp = [CH_GROUP.get(c, c) for c in chX]
+    feats = lambda i: np.nan_to_num(np.moveaxis(build_inputs(X[i:i + 1], bands, ex, chX)[0], 0, -1))  # (H, W, f)
+
+    # ---- global: class-stratified sample of valid test pixels
+    rng = np.random.default_rng(42)
+    n_c = max(args.shap_pixels // 3, 1)
+    flatY = Y.reshape(len(Y), -1)
+    picks = []
+    for c in (0, 1, 2):
+        got = np.empty((0, 2), np.int64)
+        for _ in range(50):
+            cand = np.stack([rng.integers(0, len(Y), 200_000), rng.integers(0, flatY.shape[1], 200_000)], 1)
+            got = np.unique(np.concatenate([got, cand[flatY[cand[:, 0], cand[:, 1]] == c]]), axis=0)
+            if len(got) >= n_c:
+                break
+        got = got[rng.permutation(len(got))[:n_c]]
+        picks += [(int(a), int(b), c) for a, b in got]
+    picks.sort()
+    F, cls = [], []
+    for i in sorted({a for a, _, _ in picks}):
+        fi = feats(i).reshape(-1, len(chX))
+        for a, b, c in [q for q in picks if q[0] == i]:
+            F.append(fi[b]); cls.append(c)
+    F, cls = np.array(F, np.float64), np.array(cls)
+    t0 = time.time()
+    sv0, ev = shap_flood(explainer, F[:30], k)
+    per = (time.time() - t0) / max(len(F[:30]), 1)
+    n_case = len(chosen) * (len(range(args.shap_stride // 2, Y.shape[-1], args.shap_stride)) ** 2)
+    print(f"TreeSHAP: {per:.3f} s/pixel -> ~{per * (len(F) + n_case) / 60:.0f} min for {len(F)} + {n_case} pixels")
+    sv = np.concatenate([sv0, shap_flood(explainer, F[30:], k)[0]]) if len(F) > 30 else sv0
+    add_err = float(np.abs(sv.sum(1) + ev - rf.predict_proba(F)[:, k]).max())
+    rows = []
+    for j, c in enumerate(chX):
+        rows.append({"channel": c, "group": grp[j], "mean_abs_shap_all": float(np.abs(sv[:, j]).mean()),
+                     "mean_abs_shap_true_flood": float(np.abs(sv[cls == 2, j]).mean()) if (cls == 2).any() else np.nan,
+                     "mean_abs_shap_true_nonflood": float(np.abs(sv[cls != 2, j]).mean()),
+                     "mean_shap_true_flood": float(sv[cls == 2, j].mean()) if (cls == 2).any() else np.nan})
+    g = pd.DataFrame(rows)
+    g["share_of_abs_all"] = g.mean_abs_shap_all / g.mean_abs_shap_all.sum()
+    g.to_csv(rep / "tab_rf_shap_global.csv", index=False)
+    gg = g.groupby("group", sort=False)[["mean_abs_shap_all", "mean_abs_shap_true_flood", "mean_abs_shap_true_nonflood",
+                                         "share_of_abs_all"]].sum()
+    gg.to_csv(rep / "tab_rf_shap_global_groups.csv")
+    print(f"TreeSHAP global ({len(F)} px, base value {ev:.3f}, additivity max error {add_err:.2e}):")
+    print(gg.round(4).to_string())
+
+    # ---- local: coarse SHAP maps on the CNN case patches
+    st = args.shap_stride
+    H = Y.shape[-1]
+    pos = np.arange(st // 2, H, st)
+    case_rows, panels = [], []
+    for i, a, why in chosen:
+        fi = feats(i)
+        pr = np.zeros((H * H, 3), np.float32)
+        pr[:, rf.classes_.astype(int)] = rf.predict_proba(fi.reshape(-1, len(chX)))
+        pf = pr[:, 2].reshape(H, H) >= thr
+        Fg = fi[np.ix_(pos, pos)].reshape(-1, len(chX)).astype(np.float64)
+        svg, _ = shap_flood(explainer, Fg, k)
+        e = float(np.abs(svg.sum(1) + ev - rf.predict_proba(Fg)[:, k]).max())
+        svg = svg.reshape(len(pos), len(pos), -1)
+        gmaps = {G: svg[..., [j for j, x in enumerate(grp) if x == G]].sum(-1) for G in dict.fromkeys(grp)}
+        y, val = Y[i], Y[i] != 255
+        lab = y == 2
+        mask = ((lab | pf) & val)[np.ix_(pos, pos)]
+        if not mask.any():
+            mask = val[np.ix_(pos, pos)]
+        tot = sum(np.abs(m)[mask].sum() for m in gmaps.values())
+        share = {G: float(np.abs(m)[mask].sum() / max(tot, 1e-12)) for G, m in gmaps.items()}
+        case_rows.append({"aoi": a, "case": why, "patch": i, "rf_tp_px": int((pf & lab & val).sum()),
+                          "rf_fp_px": int((pf & ~lab & val).sum()), "rf_fn_px": int((~pf & lab & val).sum()),
+                          "additivity_max_error": e, **{f"share_{G}": v for G, v in share.items()}})
+        d = decode(X[i:i + 1], bands, ex)
+        panels.append((a, why, d["post_VV"][0], y, pf, val, gmaps))
+    cr = pd.DataFrame(case_rows)
+    cr.to_csv(rep / "tab_rf_shap_cases.csv", index=False)
+    print(cr.round(3).to_string(index=False))
+
+    plt.rcParams.update({"font.size": 9, "axes.spines.top": False, "axes.spines.right": False})
+    gnames = list(panels[0][6]) if panels else []
+    fig, axs = plt.subplots(len(panels), 3 + len(gnames), figsize=(2.15 * (3 + len(gnames)), 2.25 * len(panels)), squeeze=False)
+    lab_cmap = ListedColormap(["#f0f0f0", "#08306b", "#6baed6"])
+    for r, (a, why, post, y, pfl, val, gmaps) in enumerate(panels):
+        err = np.full(y.shape + (3,), 0.92)
+        err[(pfl & (y == 2))] = (0.0, 0.62, 0.45)
+        err[(pfl & (y != 2) & val)] = (0.84, 0.37, 0.0)
+        err[(~pfl & (y == 2))] = (0.0, 0.45, 0.70)
+        err[~val] = 1.0
+        vmax = max(float(np.abs(m).max()) for m in gmaps.values()) + 1e-9
+        ims = [(post, "gray", (-25, 0), "post VV (dB)"), (np.where(val, y, 0), lab_cmap, (0, 2), "label"),
+               (err, None, None, "RF D: TP green, FP orange, FN blue")]
+        ims += [(np.kron(m, np.ones((st, st)))[:H, :H], "RdBu_r", (-vmax, vmax), f"SHAP {G} (red = raises p(flood))")
+                for G, m in gmaps.items()]
+        for c, (im, cmap, lim, title) in enumerate(ims):
+            ax = axs[r, c]
+            ax.imshow(im, cmap=cmap, vmin=None if lim is None else lim[0], vmax=None if lim is None else lim[1],
+                      interpolation="nearest")
+            ax.set_xticks([]); ax.set_yticks([])
+            if r == 0:
+                ax.set_title(title, fontsize=7)
+        axs[r, 0].set_ylabel(f"{a}\n({why})", fontsize=7)
+    fig.tight_layout(); fig.savefig(rep / "fig_xai_cases_rf.png", dpi=250); plt.close(fig)
+
+    # ---- channel-group shares: U-Net IG vs RF TreeSHAP on the same patches
+    groups = [G for G in ("post", "pre", "diff", "terrain") if G in gnames]
+    fig, ax = plt.subplots(figsize=(7, 0.55 * 2 * max(len(cr), 1) + 1))
+    labels, ypos = [], 0
+    for j, row in cr.iterrows():
+        cnn = cnn_share[cnn_share.aoi == row.aoi]
+        for name, vals in (("U-Net IG", cnn.iloc[0] if len(cnn) else None), ("RF SHAP", row)):
+            left = 0
+            for G in groups:
+                v = 0 if vals is None else float(vals.get(G, vals.get(f"share_{G}", 0)))
+                ax.barh(ypos, v, left=left, color=GROUP_COLORS[G], label=G if ypos == 0 else None, height=0.8)
+                left += v
+            labels.append(f"{row.aoi} - {name}"); ypos += 1
+        ypos += 0.5
+    ticks, t = [], 0
+    for j in range(len(cr)):
+        ticks += [t, t + 1]; t += 2.5
+    ax.set_yticks(ticks, labels, fontsize=7); ax.invert_yaxis()
+    ax.set_xlim(0, 1); ax.set_xlabel("share of |attribution| inside label- or predicted-flood pixels")
+    ax.legend(ncol=4, fontsize=7, frameon=False, loc="lower center", bbox_to_anchor=(0.5, 1.0))
+    fig.tight_layout(); fig.savefig(rep / "fig_channel_share_compare.png", dpi=250); plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(6, 3))
+    xs = np.arange(len(g))
+    ax.bar(xs - 0.2, g.mean_abs_shap_true_flood, 0.4, color=[GROUP_COLORS.get(G, "0.5") for G in g.group], label="true flood pixels")
+    ax.bar(xs + 0.2, g.mean_abs_shap_true_nonflood, 0.4, color=[GROUP_COLORS.get(G, "0.5") for G in g.group], alpha=0.45,
+           label="other / permanent pixels")
+    ax.set_xticks(xs, g.channel, rotation=45, ha="right", fontsize=7)
+    ax.set_ylabel("mean |SHAP| on p(flood)")
+    ax.set_title(f"RF D TreeSHAP on {len(F)} class-stratified test pixels", fontsize=9)
+    ax.legend(fontsize=7, frameon=False)
+    fig.tight_layout(); fig.savefig(rep / "fig_rf_shap_global.png", dpi=250); plt.close(fig)
+
+
 DEV = None
 
 
@@ -173,7 +345,9 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
     ap = argparse.ArgumentParser()
     ap.add_argument("--repeats", type=int, default=2, help="permutations per group and seed")
     ap.add_argument("--seeds", default=",".join(map(str, SEEDS)))
-    ap.add_argument("--rf", action="store_true", help="also RF D permutation importance (refits RF on the pool)")
+    ap.add_argument("--rf", action="store_true", help="also RF D: permutation importance + TreeSHAP (refits RF on the pool)")
+    ap.add_argument("--shap-pixels", type=int, default=1800, help="class-stratified test pixels for global TreeSHAP")
+    ap.add_argument("--shap-stride", type=int, default=16, help="grid step (px) of the TreeSHAP case maps")
     ap.add_argument("--max-patches", type=int, default=0, help="testing only")
     args = ap.parse_args(argv)
     cfg = load_config()
@@ -218,17 +392,27 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
         folds = pd.read_csv(outputs / "cv_v2_folds.csv", dtype={"aoi_id": str, "cv_group": str})
         excl = cv.read_excluded([outputs / "visual_check_exclude.csv", outputs / "visual_check_v2pool_exclude.csv"])
         pool = cv.pool_store(drive, folds, excl)
-        thr = json.loads((outputs / "baselines_v2_rf_thresholds.json").read_text())["rf_D"]
+        rf_thr = json.loads((outputs / "baselines_v2_rf_thresholds.json").read_text())["rf_D"]
+        print("fitting RF D (seed 42) on the pool ...")
         P = b14.fit(pool, np.arange(len(pool)), cfg, ["rf_D"], 60, 42)
         del pool
-
-        rf_scores = lambda Xp: rf_pooled_scores(P["_rf_D"], cfg["input_sets"][b14.rf_set("rf_D")], cfg, Xp, Y, thr)
+        rf, rf_ch = P["_rf_D"], cfg["input_sets"][b14.rf_set("rf_D")]
+        rf_scores = lambda Xp: rf_pooled_scores(rf, rf_ch, cfg, Xp, Y, rf_thr)
         base = rf_scores(X)
+        t_csv = outputs / "baselines_v2_test.csv"
+        if t_csv.exists() and not args.max_patches:
+            t = pd.read_csv(t_csv)
+            t = t[(t.method == "rf_D_t") & (t.key == "all")]
+            if len(t):
+                ok = abs(float(t.flood_f2.iloc[0]) - base["f2"]) < 1e-6
+                print(f"  RF refit check: F2 {base['f2']:.4f} vs locked test {float(t.flood_f2.iloc[0]):.4f} -> "
+                      f"{'identical model' if ok else 'MISMATCH (report this)'}")
         for g, members in GROUPS.items():
             bi = [bands.index(b) for b in members]
             for r in range(args.repeats):
                 Xp = X.copy(); Xp[:, bi] = X[perms[(g, r)]][:, bi]
                 s = rf_scores(Xp)
+                del Xp
                 rows.append({"model": "rf_D", "seed": 42, "group": g, "repeat": r, **{f"base_{k}": v for k, v in base.items()},
                              **{f"perm_{k}": v for k, v in s.items()}, "drop_f2": base["f2"] - s["f2"], "drop_iou": base["iou"] - s["iou"]})
         print(f"  rf_D: base F2 {base['f2']:.3f}")
@@ -319,6 +503,9 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
     pd.DataFrame(rows).to_csv(rep / "tab_xai_cases.csv", index=False)
     pd.DataFrame(del_rows).to_csv(rep / "tab_deletion.csv", index=False)
     pd.DataFrame(share_rows).fillna(0).to_csv(rep / "tab_ig_channel_share.csv", index=False)
+
+    if args.rf:
+        rf_xai(rf, rf_ch, rf_thr, cfg, X, Y, chosen, pd.DataFrame(share_rows).fillna(0), rep, args)
 
     from matplotlib.colors import ListedColormap
     fig, axs = plt.subplots(len(panels), 6, figsize=(13, 2.25 * len(panels)), squeeze=False)

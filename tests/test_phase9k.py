@@ -31,14 +31,24 @@ def test_xai_smoke(tmp_path, monkeypatch):
         outputs / "phase2_v2test_manifest.csv", index=False)
     assert _load("04_make_patches").main(stacks=stacks, patches_root=drive / "data" / "patches_v2test", out=outputs,
                                          fig_dir=tmp_path / "f", tag="_v2test") == 0
+    pytest.importorskip("shap"); pytest.importorskip("sklearn")
+    import json
+    (outputs / "baselines_v2_rf_thresholds.json").write_text(json.dumps({"rf_D": 0.3}))
     x = _load("17_xai")
-    assert x.main(["--seeds", "42", "--repeats", "1"], drive=drive, outputs=outputs) == 0
+    assert x.main(["--seeds", "42", "--repeats", "1", "--rf", "--shap-pixels", "60", "--shap-stride", "64"],
+                  drive=drive, outputs=outputs) == 0
     rep = outputs / "report" / "xai"
     for f in ("tab_permutation_importance.csv", "fig_permutation_importance.png", "tab_xai_cases.csv", "tab_deletion.csv",
               "tab_ig_channel_share.csv", "fig_xai_cases.png"):
         assert (rep / f).exists(), f
     pi = pd.read_csv(rep / "tab_permutation_importance_runs.csv")
-    assert set(pi.group) == {"post", "pre", "terrain"} and set(pi.model) == {"unet"}
+    assert set(pi.group) == {"post", "pre", "terrain"} and set(pi.model) == {"unet", "rf_D"}
+    for f in ("tab_rf_shap_global.csv", "tab_rf_shap_cases.csv", "fig_xai_cases_rf.png", "fig_channel_share_compare.png",
+              "fig_rf_shap_global.png"):
+        assert (rep / f).exists(), f
+    rc = pd.read_csv(rep / "tab_rf_shap_cases.csv")
+    assert rc.additivity_max_error.max() < 1e-6                     # exact Shapley values
+    assert abs(rc[[c for c in rc if c.startswith("share_")]].sum(axis=1) - 1).max() < 1e-6
     sh = pd.read_csv(rep / "tab_ig_channel_share.csv")
     assert abs(sh[["post", "pre", "diff", "terrain"]].sum(axis=1) - 1).max() < 1e-6
     d = pd.read_csv(rep / "tab_deletion.csv")

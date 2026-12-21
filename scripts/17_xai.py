@@ -348,6 +348,8 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
     ap.add_argument("--rf", action="store_true", help="also RF D: permutation importance + TreeSHAP (refits RF on the pool)")
     ap.add_argument("--shap-pixels", type=int, default=1800, help="class-stratified test pixels for global TreeSHAP")
     ap.add_argument("--shap-stride", type=int, default=16, help="grid step (px) of the TreeSHAP case maps")
+    ap.add_argument("--reuse-perm", action="store_true",
+                    help="reuse the CNN rows of an earlier tab_permutation_importance_runs.csv (same perms, rng 42)")
     ap.add_argument("--max-patches", type=int, default=0, help="testing only")
     args = ap.parse_args(argv)
     cfg = load_config()
@@ -368,11 +370,19 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
     # ---------------- 1. grouped permutation importance
     rows = []
     rng = np.random.default_rng(42)
+    old_p = rep / "tab_permutation_importance_runs.csv"
+    reuse = set()
+    if args.reuse_perm and old_p.exists():
+        old = pd.read_csv(old_p)
+        old = old[(old.model != "rf_D") & old.seed.isin(seeds) & (old.repeat < args.repeats)]
+        rows += old.to_dict("records")
+        reuse = set(zip(old.model, old.seed))
+        print(f"reusing {len(old)} CNN permutation rows from {old_p.name}")
     perms = {(g, r): rng.permutation(len(X)) for g in GROUPS for r in range(args.repeats)}   # same perms for every model
     for arch, tag in (("unet", ""), ("deeplabv3plus", "_dlv3p")):
         for sd in seeds:
             p = runs / f"final_D{tag}_s{sd}" / "LOCK.json"
-            if not p.exists():
+            if not p.exists() or (arch, sd) in reuse:
                 continue
             lock = json.loads(p.read_text()); lock["_run_dir"] = str(p.parent)
             run = Runner(cv, cfg, lock, DEV)
@@ -385,7 +395,7 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
                                  **{f"base_{k}": v for k, v in base.items()}, **{f"perm_{k}": v for k, v in s.items()},
                                  "drop_f2": base["f2"] - s["f2"], "drop_iou": base["iou"] - s["iou"]})
             print(f"  {arch} seed {sd}: base F2 {base['f2']:.3f}; " +
-                  ", ".join(f"{g} -{np.mean([r['drop_f2'] for r in rows if r['model'] == arch and r['seed'] == sd and r['group'] == g]):.3f}"
+                  ", ".join(f"{g} drop {np.mean([r['drop_f2'] for r in rows if r['model'] == arch and r['seed'] == sd and r['group'] == g]):.3f}"
                             for g in GROUPS))
     if args.rf:
         b14 = _mod("14_baselines_v2")
@@ -449,11 +459,13 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
     lock = json.loads(p.read_text()); lock["_run_dir"] = str(p.parent)
     run = Runner(cv, cfg, lock, DEV)
     aoi = store.aoi[:len(X)]; win = store.windows[:len(X)]
-    probs = run.proba(run.inputs(X))
-    pf = probs[:, 2] >= run.thr
-    lab = Y == 2
-    valid = Y != 255
-    tp = (pf & lab & valid).sum((1, 2)); fp = (pf & ~lab & valid).sum((1, 2)); fn = (~pf & lab & valid).sum((1, 2))
+    tp, fp, fn = (np.zeros(len(X), np.int64) for _ in range(3))
+    for b0 in range(0, len(X), 16):                   # batched: the whole test as float32 needs > 8 GB of RAM
+        pfb = run.proba(run.inputs(X[b0:b0 + 16]))[:, 2] >= run.thr
+        lb, vb = Y[b0:b0 + 16] == 2, Y[b0:b0 + 16] != 255
+        tp[b0:b0 + 16] = (pfb & lb & vb).sum((1, 2)); fp[b0:b0 + 16] = (pfb & ~lb & vb).sum((1, 2))
+        fn[b0:b0 + 16] = (~pfb & lb & vb).sum((1, 2))
+    print(f"case selection done ({len(X)} patches)")
     chosen = []
     for a, mode, why in CASES:
         idx = np.flatnonzero(aoi == a)
@@ -473,9 +485,12 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
     run.model.float()
     for i, a, why in chosen:
         xin = run.inputs(X[i:i + 1])[0]
-        mask = (lab[i] | pf[i]) & valid[i]
+        pfi = run.proba(xin[None])[0, 2] >= run.thr
+        labi, vali = Y[i] == 2, Y[i] != 255
+        mask = (labi | pfi) & vali
         if mask.sum() == 0:
-            mask = valid[i]
+            mask = vali
+        print(f"  case {a} ({why}): occlusion, IG, sanity, deletion ...")
         f = target_fn(torch, run.model, mask)
         occ, base = occlusion(torch, f, xin)
         ig = integrated_gradients(torch, f, xin)
@@ -499,7 +514,7 @@ def main(argv=None, drive: Path | None = None, outputs: Path | None = None) -> i
         rows.append({"aoi": a, "window": win[i], "patch": i, "case": why, "target_p_flood": base, "tp_px": int(tp[i]),
                      "fp_px": int(fp[i]), "fn_px": int(fn[i]), "ig_spearman_trained_vs_random": rho})
         d = decode(X[i:i + 1], bands, cfg["export"])
-        panels.append((a, win[i], why, d["post_VV"][0], d["pre_VV"][0], Y[i], pf[i], valid[i], occ, np.clip(ig.sum(0), 0, None)))
+        panels.append((a, win[i], why, d["post_VV"][0], d["pre_VV"][0], Y[i], pfi, vali, occ, np.clip(ig.sum(0), 0, None)))
     pd.DataFrame(rows).to_csv(rep / "tab_xai_cases.csv", index=False)
     pd.DataFrame(del_rows).to_csv(rep / "tab_deletion.csv", index=False)
     pd.DataFrame(share_rows).fillna(0).to_csv(rep / "tab_ig_channel_share.csv", index=False)

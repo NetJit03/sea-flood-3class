@@ -51,6 +51,11 @@ def test_xai_smoke(tmp_path, monkeypatch):
     assert abs(rc[[c for c in rc if c.startswith("share_")]].sum(axis=1) - 1).max() < 1e-6
     sh = pd.read_csv(rep / "tab_ig_channel_share.csv")
     assert abs(sh[["post", "pre", "diff", "terrain"]].sum(axis=1) - 1).max() < 1e-6
+    # second run reuses the CNN permutation rows (no retraining of anything, same numbers)
+    assert x.main(["--seeds", "42", "--repeats", "1", "--reuse-perm"], drive=drive, outputs=outputs) == 0
+    pi2 = pd.read_csv(rep / "tab_permutation_importance_runs.csv")
+    u1, u2 = pi[pi.model == "unet"].reset_index(drop=True), pi2[pi2.model == "unet"].reset_index(drop=True)
+    assert len(u1) == len(u2) == 3 and (u1.drop_f2 - u2.drop_f2).abs().max() < 1e-12
     d = pd.read_csv(rep / "tab_deletion.csv")
     assert set(d.method) == {"occlusion", "integrated_gradients", "random"}
 

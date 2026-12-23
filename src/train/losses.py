@@ -73,7 +73,7 @@ def lovasz_softmax(logits: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
 
 
 class CELovaszLoss(torch.nn.Module):
-    """Weighted CE + Lovasz-softmax (Helleis et al. 2022, IEEE JSTARS: CE+Lovasz raised IoU over CE)."""
+    """Weighted CE + Lovasz-softmax (Bereczky [formerly listed as Helleis] et al. 2022, IEEE JSTARS: CE+Lovasz raised IoU over CE)."""
 
     def __init__(self, class_weights: torch.Tensor, ce_weight: float = 1.0, lovasz_weight: float = 1.0):
         super().__init__()
